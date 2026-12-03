@@ -1,68 +1,87 @@
-# NBT CarPlay / Android Auto installer
+# NBT CarPlay / Android Auto 中文安装器
 
-Installs CarPlay and Android Auto on an original BMW NBT (QNX). Afterwards **Multimedia** has the entry
-**CarPlay / Android Auto**. The installer only needs SSH access to the NBT: IP address and root password. The password
-is not stored anywhere. Its window is in German or English, following the computer's language.
+为宝马第一代 NBT（QNX）安装 CarPlay 和 Android Auto。安装后可从「多媒体 → CarPlay / Android Auto」进入。
+安装器界面、操作提示和本项目的车机菜单使用简体中文。安装需要车机的 SSH 地址和 root 密码，密码不会保存到电脑。
 
-## First: SSH access
+## 准备 SSH 访问
 
-The stock NBT does not accept SSH logins, so SSH has to be unlocked once:
+原厂 NBT 需要先开启 SSH 登录。可以使用 FeatureInstaller，或按照项目的调试串口说明自行开启。
+FeatureInstaller 有时需要尝试多次，最后一步报错时也可以先测试 SSH 是否已能连接。
 
-- with **FeatureInstaller**. It can take several attempts, and the last step sometimes reports errors although SSH
-  works: test the connection afterwards, e.g. `ssh root@169.254.199.99`;
-- or yourself through the debug serial port: [../docs/SSH-ACCESS-SERIAL.md](../docs/SSH-ACCESS-SERIAL.md).
-
-The root password is given in this forum thread (about the NBT Evo in the Toyota Supra):
-[SSH access guide (supramkv.com)](https://www.supramkv.com/threads/ssh-access-guide-supra-nbtevo-headunit.24190/).
-
-Unlocking SSH changes the head unit's configuration. Like everything here, you do it at your own risk.
-
-## Use
-
-1. Connect the laptop to the car with the ENET cable, ignition on. The NBT usually answers at `169.254.199.99`.
-2. Start the installer:
-   - Windows: `NBT-AndroidAuto-Installer.exe`
-   - macOS: `NBT-AndroidAuto-Installer.app`; the first time open it with right-click → Open (the app is not signed).
-3. Enter the IP address and the password, click **Install / Update**. The **Gateway** field (for **Restart system** on
-   the iDrive page) can stay empty: the installer then looks up the car's gateway itself, or keeps the one already
-   stored. **Search** fills the field from the car; an address typed in replaces the stored one. If nothing is found,
-   the log says so and the page answers "Gateway not reachable": type the gateway's IP address (shown e.g. by ISTA or
-   E-Sys) into the field and install again.
-4. Restart iDrive.
-5. Plug in the phone and open **Multimedia → CarPlay / Android Auto**.
-
-**Update:** run the installer of the new release the same way; settings are kept. **Uninstall** removes exactly the
-two installed folders. **Save diagnostic logs** downloads the logs as a zip, e.g. for a bug report.
-
-## What is written to the NBT
-
-| Folder | Content |
-|---|---|
-| `/var/opt/hmi/data/rw/NbtAndroidAutoRT/` | The service and its programs, certificates, `boot.sh`, `restart.sh`, settings files, CarPlay pairing (`carplay/`), `logs/`, `snapshots/` |
-| `/var/opt/hmi/data/rw/Plugins/NbtAndroidAuto/` | The iDrive plugin (menu entry and page) |
-
-Every file is written as `.tmp` first, read back, compared byte by byte and only then renamed. No other system file
-is changed. In memory only, gone at the next reboot: at every boot `boot.sh` links the CarPlay call library as the car's
-hands-free engine's `/opt/speech/lib/liba2i_client.so` (process manager link, docs/CARPLAY.md), and the service keeps
-its state in `/fs/ram3` and `/dev/shmem`. After **Uninstall**, reboot the head unit: the hands-free engine keeps the
-library loaded until then (it only passes the car's audio through while no CarPlay call runs).
-
-## Without the app (Windows, macOS, Linux)
-
+```sh
+ssh root@169.254.199.99
 ```
+
+[调试串口说明](../docs/SSH-ACCESS-SERIAL.md)
+
+root 密码可参考项目原文引用的论坛帖子。开启 SSH 会修改车机配置，请自行承担修改风险。
+[SSH 访问指南](https://www.supramkv.com/threads/ssh-access-guide-supra-nbtevo-headunit.24190/)
+
+## 安装与使用
+
+1. 用 ENET 网线连接电脑和车辆，打开点火开关。NBT 的常见 IP 地址是 `169.254.199.99`。
+2. Windows 上运行 `NBT-AndroidAuto-Installer.exe`。macOS 上运行 `NBT-AndroidAuto-Installer.app`，首次启动可右键选择「打开」。
+3. 输入车机 IP 地址和 root 密码，点击「安装 / 更新」。
+4. 「车辆网关」用于车机菜单中的「重启车机」。留空时，安装器自动搜索网关，或继续使用已保存的地址。点击「搜索」可以自动填写，手动输入的地址会替换已保存的地址。
+5. 如果提示未找到网关，可用 ISTA 或 E-Sys 查看网关 IP，填入后重新安装。
+6. 长按音量电源键约 30 秒重启 iDrive。
+7. 插入手机，打开「多媒体 → CarPlay / Android Auto」。
+
+更新时使用新版安装器再次安装，原有设置会保留。点击「卸载」可移除安装的两个目录，卸载后请重启车机。
+点击「保存诊断日志」可下载 ZIP 日志，供故障排查使用。
+
+## 车机菜单对照
+
+| 中文菜单 | 用途 |
+|---|---|
+| 进入 CarPlay 或 Android Auto | 显示手机投屏 |
+| 自动连接 | 手机连接后自动启动投屏 |
+| 播放 CarPlay 声音 / 播放 Android Auto 声音 | 切换到手机音源并请求播放 |
+| 长按返回键显示投屏 | 长按旋钮旁的 BACK 键调出手机画面 |
+| 显示信息浮窗 | 在手机画面上显示行程和车辆信息 |
+| 全屏显示 * | 使用全屏画面 |
+| 使用软件解码 * | 切换为 CPU 视频解码 |
+| 限制为 30 帧 * | 将视频帧率限制为 30 帧每秒 |
+| 显示帧率 | 显示实际画面帧率 |
+| 显示音量变化 | 调音量时显示提示 |
+| 使用大号信息浮窗 | 扩大行程与车辆信息浮窗 |
+| 断开后恢复原音源 | 结束手机连接后切回之前的音源 |
+| 调试交互（隐藏投屏） | 临时隐藏手机画面以检查原车界面 |
+| 恢复默认设置 | 将插件设置恢复为默认值 |
+
+带 `*` 的选项在重启车机后生效。
+
+## 写入车机的内容
+
+| 目录 | 内容 |
+|---|---|
+| `/var/opt/hmi/data/rw/NbtAndroidAutoRT/` | 服务程序、证书、启动与重启脚本、设置、CarPlay 配对信息、日志和诊断快照 |
+| `/var/opt/hmi/data/rw/Plugins/NbtAndroidAuto/` | iDrive 菜单插件和界面资源 |
+
+每个文件先写入 `.tmp` 临时文件，再回读逐字节校验，成功后才替换目标文件。
+运行时，`boot.sh` 在内存中把 CarPlay 通话库链接为免提引擎的 `/opt/speech/lib/liba2i_client.so`，
+服务也会在 `/fs/ram3` 和 `/dev/shmem` 保存运行状态。重启后会清除这些内存状态。
+卸载后需要重启，免提引擎才会释放已加载的通话库。未进行 CarPlay 通话时，该库传递原车音频。
+
+## 使用 Python 版本
+
+需要 Python 3.8 或更新版本。安装 `paramiko` 3.x，4.x 已移除 NBT 所需的旧版 `ssh-rsa` 支持。
+`payload/` 文件夹应放在安装脚本旁边。
+
+```sh
 pip3 install "paramiko>=3.4,<4"
 python3 nbt_aa_installer.py
-python3 nbt_aa_installer.py --cli install
 ```
 
-The first line installs paramiko (version 4 no longer supports the NBT's old `ssh-rsa`), the second opens the window,
-the third installs from the terminal (`--gateway <ip>` sets the gateway address, otherwise it is searched);
-`--cli reboot` reboots the head unit (`nbt_reset` through the gateway, as "Restart system"). The `payload/` folder must be next to the script.
+命令行安装与重启可使用以下命令。`--gateway <ip>` 可以手动指定车辆网关。
 
-## For developers
+```sh
+python3 nbt_aa_installer.py --cli install
+python3 nbt_aa_installer.py --cli reboot
+```
 
-- `python installer/make_payload.py [version]` collects the build's files into `installer/payload/`, with
-  `manifest.json` (SHA-256 per file). The folder is not checked in.
-- `installer/build_windows.ps1` builds the Windows .exe, `installer/build_mac.sh` the app on a Mac.
-- For tests in a QNX VM there are hidden options `--key <ssh-key>` and `--root <test folder>`, which install below a
-  test folder instead of the system.
+## 开发与打包
+
+- `python installer/make_payload.py [version]` 将构建结果收集到 `installer/payload/`，并生成每个文件的 SHA-256 清单。
+- `installer/build_windows.ps1` 生成 Windows 安装器，`installer/build_mac.sh` 在 Mac 上生成应用。
+- QNX 虚拟机测试可使用隐藏选项 `--key <ssh-key>` 和 `--root <测试目录>`。

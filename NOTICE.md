@@ -172,3 +172,8 @@ source code for the parts of those libraries.
 
 BMW and iDrive are trademarks of BMW AG. Android and Android Auto are trademarks of Google LLC. This project is not
 affiliated with or endorsed by them.
+
+## Noto Sans SC
+
+The Chinese bitmap glyphs in `src/android_auto/decoder/nbt_panel_font.h` are rendered from Noto Sans SC, distributed under the SIL Open Font License 1.1. The license is included in [LICENSE-Noto.txt](LICENSE-Noto.txt). Font source: https://github.com/notofonts/noto-cjk/tree/main/Sans/SubsetOTF/SC.
+Regenerate the font with `python scripts/gen_panel_font.py DejaVuSans.ttf 22 NotoSansSC-Regular.otf`. The checked-in header includes the glyphs required for the Chinese overlays.

@@ -73,7 +73,7 @@
 #include "libavutil/cpu.h"
 #include "libavutil/pixdesc.h"
 #include "nbt_hwdec.h"
-#include "nbt_panel_font.h"
+#include "nbt_panel_text.h"
 
 #define RT_DIR "/var/opt/hmi/data/rw/NbtAndroidAutoRT"
 #define HIDDEN_FILE "/fs/ram3/nbt-aa-hidden"
@@ -566,25 +566,12 @@ static struct {
 #define I_COOLANT "\x0a"
 #define I_OIL "\x0b"
 #define I_BATTERY "\x0c"
-static int panel_glyph(unsigned char c)
-{
-    return c >= 32 && c <= 126 ? c - 32 : c == 0xb0 ? 95 : c >= 1 && c <= 12 ? 95 + c : '?' - 32;
-}
-
-static int panel_width(const char* t)
-{
-    int w = 0;
-    for (; *t; ++t)
-        w += panel_glyphs[panel_glyph((unsigned char)*t)].advance;
-    return w;
-}
-
 /* align: 0 left at x, 1 centred on x, 2 right at x */
 static void panel_text_at(const char* t, int x, int top, int align)
 {
     x -= align == 1 ? panel_width(t) / 2 : align == 2 ? panel_width(t) : 0;
-    for (; *t; ++t) {
-        const int g = panel_glyph((unsigned char)*t);
+    while (*t) {
+        const int g = panel_glyph(&t);
         const unsigned char* bits = panel_bits + panel_glyphs[g].offset;
         const int gw = panel_glyphs[g].width, gx = x + panel_glyphs[g].left;
         for (int row = 0; row < PANEL_FONT_HEIGHT; ++row) {
@@ -731,7 +718,7 @@ static void panel_compose(void)
             } else
                 started[0] = 0;
         }
-        const char* const title = !paged ? "Trip computer" : g_panel.page == 2 ? "Car" : "Trip";
+        const char* const title = !paged ? "行程信息" : g_panel.page == 2 ? "车辆" : "行程";
         panel_text_at(title, R, PANEL_PAD_Y, 0);
         if (avg[0])
             panel_text_at(avg, L, PANEL_PAD_Y, 2);
@@ -756,11 +743,11 @@ static void panel_compose(void)
     int hours = 0, minutes;
     kombi_value(kombi, "hours", &hours);
     if (kombi_value(kombi, "minutes", &minutes) && hours > 0)
-        snprintf(b, sizeof(b), I_STOPWATCH "%d:%02d h", hours, minutes);
+        snprintf(b, sizeof(b), I_STOPWATCH "%d:%02d 时", hours, minutes);
     else if (kombi_value(kombi, "minutes", &minutes))
-        snprintf(b, sizeof(b), I_STOPWATCH "%d min", minutes);
+        snprintf(b, sizeof(b), I_STOPWATCH "%d 分", minutes);
     else
-        strcpy(b, I_STOPWATCH "-- min");
+        strcpy(b, I_STOPWATCH "-- 分");
     if (kombi_value(kombi, "km", &v))
         snprintf(c, sizeof(c), I_ROAD "%d km", v);
     else
@@ -1302,8 +1289,8 @@ static uint8_t g_vol_text[VOL_W * VOL_H];   /* the name's coverage */
 static void vol_text(const char* t, int x, int top)
 {
     memset(g_vol_text, 0, sizeof(g_vol_text));
-    for (; *t; ++t) {
-        const int g = panel_glyph((unsigned char)*t);
+    while (*t) {
+        const int g = panel_glyph(&t);
         const unsigned char* bits = panel_bits + panel_glyphs[g].offset;
         const int gw = panel_glyphs[g].width;
         for (int pass = 0; pass < 2; ++pass) {
@@ -1383,7 +1370,7 @@ static int g_vol_base_muted = -1, g_vol_base_type = -1;
 static void vol_base(int muted, int type)
 {
     const int by = VOL_BAR_Y, iy = VOL_BAR_Y + (VOL_BAR_H - VOL_ICON_H) / 2;
-    vol_text(type == 1 ? "Entertainment" : type == 2 ? "Telephone call" : "Volume", VOL_BAR_X, VOL_TEXT_TOP);
+    vol_text(type == 1 ? "媒体音量" : type == 2 ? "通话音量" : "音量", VOL_BAR_X, VOL_TEXT_TOP);
     for (int row = 0; row < VOL_H; ++row)
         for (int col = 0; col < VOL_W; ++col) {
             const int cover = vol_cover(col, row, 0), inner = vol_cover(col, row, 1);
@@ -1524,17 +1511,17 @@ static int round_cover(int col, int row, int w, int h, double r0, double inset)
 
 static void fps_draw(int value)
 {
-    char text[16];
-    snprintf(text, sizeof(text), "%d fps", value);
+    char text[32];
+    snprintf(text, sizeof(text), "%d 帧/秒", value);
     static uint8_t cov[FPS_W * FPS_H];
     memset(cov, 0, sizeof(cov));
     int x = 0;
-    for (const char* t = text; *t; ++t)
-        x += panel_glyphs[panel_glyph((unsigned char)*t)].advance;
+    for (const char* t = text; *t;)
+        x += panel_glyphs[panel_glyph(&t)].advance;
     x = (FPS_W - x) / 2;
     const int top = (FPS_H - PANEL_FONT_HEIGHT) / 2;
-    for (const char* t = text; *t; ++t) {
-        const int g = panel_glyph((unsigned char)*t);
+    for (const char* t = text; *t;) {
+        const int g = panel_glyph(&t);
         const unsigned char* bits = panel_bits + panel_glyphs[g].offset;
         const int gw = panel_glyphs[g].width, gx = x + panel_glyphs[g].left;
         for (int row = 0; row < PANEL_FONT_HEIGHT; ++row)

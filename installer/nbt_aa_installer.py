@@ -23,8 +23,6 @@ import hashlib
 import io
 import ipaddress
 import json
-import locale
-import os
 import queue
 import socket
 import struct
@@ -39,7 +37,7 @@ try:
 except ImportError:  # shown nicely by the GUI / CLI below
     paramiko = None
 
-APP_NAME = 'NBT Android Auto Installer'
+APP_NAME = 'NBT CarPlay / Android Auto 中文安装器'
 DEFAULT_HOST = '169.254.199.99'
 RT_DIR = '/var/opt/hmi/data/rw/NbtAndroidAutoRT'
 PLUGIN_DIR = '/var/opt/hmi/data/rw/Plugins/NbtAndroidAuto'
@@ -52,71 +50,37 @@ def payload_dir():
 
 # --------------------------------------------------------------------------------------------------------------------
 # texts
-def _is_german():
-    names = [os.environ.get(k, '') for k in ('LC_ALL', 'LC_MESSAGES', 'LANG')]
-    try:
-        names.append(locale.getlocale()[0] or '')
-    except ValueError:
-        pass
-    if sys.platform == 'win32':
-        try:
-            import ctypes
-            if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3ff == 0x07:
-                return True
-        except Exception:
-            pass
-    return any(n.lower().startswith(('de', 'german')) for n in names)
-
-
-GERMAN = _is_german()
 T = {
-    'host': ('IP-Adresse des NBT', 'NBT IP address'),
-    'port': ('Port', 'Port'),
-    'user': ('Benutzer', 'User'),
-    'password': ('Passwort', 'Password'),
-    'install': ('Installieren / Aktualisieren', 'Install / Update'),
-    'uninstall': ('Deinstallieren', 'Uninstall'),
-    'logs': ('Diagnose-Logs speichern', 'Save diagnostic logs'),
-    'intro': ('Laptop per Ethernet (ENET) mit dem Auto verbinden, Zuendung an, IP und root-Passwort eingeben.',
-              'Connect the laptop to the car via Ethernet (ENET), ignition on, enter IP and root password.'),
-    'confirm_uninstall': ('Android Auto wirklich vom NBT entfernen?', 'Really remove Android Auto from the NBT?'),
-    'done_install': ('Fertig. Jetzt das iDrive neu starten (Ein/Aus-Knopf ca. 30 s halten). Danach: Multimedia -> '
-                     'Android Auto.',
-                     'Done. Now restart iDrive (hold the power button for about 30 s). Then: Multimedia -> Android '
-                     'Auto.'),
-    'done_uninstall': ('Entfernt. Nach dem naechsten iDrive-Neustart ist der Menuepunkt weg.',
-                       'Removed. The menu entry is gone after the next iDrive restart.'),
-    'busy': ('Bitte warten ...', 'Please wait ...'),
-    'rebooting': ('Starte die Head Unit neu (nbt_reset ueber das Gateway) ...',
-                  'Rebooting the head unit (nbt_reset through the gateway) ...'),
-    'rebooted': ('Die Head Unit startet neu.', 'The head unit is rebooting.'),
-    'gateway_found': ('Gateway des Autos gefunden und gespeichert (fuer "System neu starten"): %s',
-                      'Found and stored the gateway of the car (for "Restart system"): %s'),
-    'gateway_missing': ('Gateway des Autos nicht gefunden: "System neu starten" auf der Seite geht erst, wenn seine '
-                        'IP-Adresse eingetragen ist. Dazu die Adresse oben ins Feld "Gateway" schreiben (zeigen z. B. '
-                        'ISTA oder E-Sys an) und noch einmal installieren.',
-                        'The gateway of the car was not found: "Restart system" on the page only works once its IP '
-                        'address is set. Enter it in the "Gateway" field above (shown e.g. by ISTA or E-Sys) and '
-                        'install again.'),
-    'gateway': ('Gateway (fuer "System neu starten")', 'Gateway (for "Restart system")'),
-    'gateway_search': ('Suchen', 'Search'),
-    'gateway_searching': ('Suche das Gateway des Autos ...', 'Searching for the gateway of the car ...'),
-    'gateway_search_found': ('Gateway gefunden: %s', 'Gateway found: %s'),
-    'gateway_search_none': ('Kein Gateway gefunden. Ist das Kabel am Auto und die Zuendung an? Die Adresse kann auch '
-                            'von Hand eingetragen werden.',
-                            'No gateway found. Is the cable in the car and the ignition on? The address can also be '
-                            'entered by hand.'),
-    'gateway_bad': ('Die Gateway-Adresse ist keine IPv4-Adresse: %s', 'The gateway address is not an IPv4 address: %s'),
-    'gateway_stored': ('Gateway gespeichert (fuer "System neu starten"): %s', 'Stored the gateway (for "Restart system"): %s'),
-    'no_paramiko': ('Das Python-Paket "paramiko" fehlt: pip install paramiko',
-                    'The Python package "paramiko" is missing: pip install paramiko'),
-    'error': ('Fehler', 'Error'),
+    'host': 'NBT 车机 IP 地址',
+    'port': '端口',
+    'user': '用户名',
+    'password': '密码',
+    'install': '安装 / 更新',
+    'uninstall': '卸载',
+    'logs': '保存诊断日志',
+    'intro': '用 ENET 网线连接电脑与车辆，打开点火开关，然后输入车机 IP 地址和 root 密码。',
+    'confirm_uninstall': '确定从 NBT 车机移除 CarPlay / Android Auto？',
+    'done_install': '安装完成。请长按音量电源键约 30 秒重启 iDrive，然后进入「多媒体 → CarPlay / Android Auto」。',
+    'done_uninstall': '已卸载。下次重启 iDrive 后，菜单项将消失。',
+    'busy': '请稍候…',
+    'rebooting': '正在通过车辆网关重启车机…',
+    'rebooted': '车机正在重启。',
+    'gateway_found': '已找到并保存车辆网关（用于重启系统）：%s',
+    'gateway_missing': '未找到车辆网关。请在上方「车辆网关」中填入 IP 地址后重新安装，才能使用菜单中的「重启车机」。网关地址可在 ISTA 或 E-Sys 中查看。',
+    'gateway': '车辆网关（用于重启车机）',
+    'gateway_search': '搜索',
+    'gateway_searching': '正在搜索车辆网关…',
+    'gateway_search_found': '已找到车辆网关：%s',
+    'gateway_search_none': '未找到车辆网关。请检查 ENET 网线是否连接、点火开关是否打开，也可以手动输入网关地址。',
+    'gateway_bad': '车辆网关地址必须是有效的 IPv4 地址：%s',
+    'gateway_stored': '已保存车辆网关（用于重启车机）：%s',
+    'no_paramiko': '缺少 Python 组件 paramiko，请执行：pip install "paramiko>=3.4,<4"',
+    'error': '错误',
 }
 
 
 def tr(key):
-    return T[key][0 if GERMAN else 1]
-
+    return T[key]
 
 class InstallError(Exception):
     pass
@@ -137,19 +101,17 @@ class Nbt:
                                 look_for_keys=False, allow_agent=False, timeout=20, banner_timeout=60,
                                 auth_timeout=60)
         except paramiko.AuthenticationException:
-            raise InstallError('Login failed: wrong user or password.' if not GERMAN else
-                               'Anmeldung fehlgeschlagen: Benutzer oder Passwort falsch.')
+            raise InstallError('登录失败，请检查用户名和密码。')
         except paramiko.SSHException as exc:
             if 'host key' in str(exc).lower():
-                raise InstallError('The NBT only offers ssh-rsa host keys, which paramiko %s no longer supports. '
-                                   'Use paramiko 3.x: pip install "paramiko>=3.4,<4"' % paramiko.__version__)
-            raise InstallError('SSH error: %s' % exc)
+                raise InstallError('NBT 仅支持 ssh-rsa 主机密钥，paramiko %s 已不支持。'
+                                   '请安装 3.x 版本：pip install "paramiko>=3.4,<4"' % paramiko.__version__)
+            raise InstallError('SSH 连接错误：%s' % exc)
         except (socket.timeout, OSError) as exc:
-            raise InstallError(('No connection to %s:%d (%s). Cable, IP address and ignition?' if not GERMAN else
-                                'Keine Verbindung zu %s:%d (%s). Kabel, IP-Adresse und Zuendung pruefen.')
+            raise InstallError('无法连接 %s:%d（%s）。请检查网线、IP 地址和点火开关。'
                                % (host, port, exc))
         key = self.client.get_transport().get_remote_server_key()
-        self.log('SSH %s@%s:%d  host key %s %s' % (user, host, port, key.get_name(),
+        self.log('SSH %s@%s:%d  主机密钥 %s %s' % (user, host, port, key.get_name(),
                                                    hashlib.sha256(key.asbytes()).hexdigest()[:32]))
         self.client.get_transport().set_keepalive(15)
 
@@ -176,12 +138,12 @@ class Nbt:
                 break
             if time.monotonic() > deadline:
                 channel.close()
-                raise InstallError('Timeout: ' + command)
+                raise InstallError('操作超时：' + command)
             time.sleep(0.02)
         code = channel.recv_exit_status()
         channel.close()
         if check and code != 0:
-            raise InstallError('Command failed (%d): %s\n%s' % (code, command, (err or out).decode('utf-8', 'replace')))
+            raise InstallError('命令执行失败（%d）：%s\n%s' % (code, command, (err or out).decode('utf-8', 'replace')))
         return code, bytes(out), bytes(err)
 
     def put(self, data, target, mode):
@@ -191,7 +153,7 @@ class Nbt:
         _, back, _ = self.run("cat '%s'" % tmp)
         if back != data:
             self.run("rm -f '%s'" % tmp, check=False)
-            raise InstallError('Read-back mismatch: ' + target)
+            raise InstallError('写入后校验失败：' + target)
         self.run("chmod %s '%s' && mv '%s' '%s'" % (mode, tmp, tmp, target))
 
 
@@ -237,12 +199,12 @@ def load_manifest():
     directory = payload_dir()
     manifest_path = directory / 'manifest.json'
     if not manifest_path.exists():
-        raise InstallError('Payload missing: ' + str(manifest_path))
+        raise InstallError('缺少安装文件：' + str(manifest_path))
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     for entry in manifest['files']:
         data = (directory / entry['source']).read_bytes()
         if hashlib.sha256(data).hexdigest() != entry['sha256']:
-            raise InstallError('Payload damaged: ' + entry['source'])
+            raise InstallError('安装文件已损坏：' + entry['source'])
         entry['data'] = data
     return manifest
 
@@ -250,28 +212,28 @@ def load_manifest():
 def preflight(nbt, log, root):
     code, out, _ = nbt.run('uname -s; uname -m; uname -r', check=False)
     info = out.decode('utf-8', 'replace').split()
-    log('System: ' + ' '.join(info))
+    log('系统：' + ' '.join(info))
     if not info or info[0] != 'QNX':
-        raise InstallError('This is not a QNX head unit (uname: %s).' % ' '.join(info))
+        raise InstallError('车机系统不符合要求，需要 QNX 系统（uname：%s）。' % ' '.join(info))
     checks = [
-        ("test -d '%s/var/opt/hmi/data/rw'" % root, 'HMI data directory /var/opt/hmi/data/rw', True),
-        ("test -x '%s/opt/mm/bin/NmeCmdLine'" % root, 'Cinemo NmeCmdLine (video decoder)', True),
-        ("test -f '%s/opt/mm/lib/cinemo/cinemo_classes.xml'" % root, 'Cinemo configuration', True),
-        ("test -f '%s/opt/sys/lib/libsys_dsi_colibry.so.3'" % root, 'DSI library (iDrive controller)', False),
+        ("test -d '%s/var/opt/hmi/data/rw'" % root, 'HMI 数据目录 /var/opt/hmi/data/rw', True),
+        ("test -x '%s/opt/mm/bin/NmeCmdLine'" % root, 'Cinemo NmeCmdLine（视频解码器）', True),
+        ("test -f '%s/opt/mm/lib/cinemo/cinemo_classes.xml'" % root, 'Cinemo 配置', True),
+        ("test -f '%s/opt/sys/lib/libsys_dsi_colibry.so.3'" % root, 'DSI 库（iDrive 旋钮控制）', False),
         ("test -e '%s/dev/DisplayManager:0'" % root, 'DisplayManager', False),
     ]
     for command, what, required in checks:
         ok = nbt.run(command, check=False)[0] == 0
-        log(('  ok      ' if ok else ('  MISSING ' if required else '  warning ')) + what)
+        log(('  正常    ' if ok else ('  缺少    ' if required else '  提示    ')) + what)
         if required and not ok:
-            raise InstallError('Unsupported head unit: %s not found. Only the original NBT is supported.' % what)
+            raise InstallError('车机不受支持：未找到 %s。仅支持第一代 NBT。' % what)
     if nbt.run('test -d /opt/hmi/ID5/data/ro/Plugins/NbtAad -o -d /var/opt/hmi/data/rw/Plugins/NbtAad',
                check=False)[0] == 0:
-        log('  warning another Android Auto solution (NbtAad) is installed - do not run both at once')
+        log('  提示：检测到另一套 Android Auto 程序（NbtAad），请避免同时运行。')
     probe = root + RT_DIR + '/.write-test'
     nbt.run("mkdir -p '%s' '%s'" % (root + RT_DIR, root + PLUGIN_DIR))
     if nbt.run("touch '%s' && rm -f '%s'" % (probe, probe), check=False)[0] != 0:
-        raise InstallError('The HMI data directory is read-only.')
+        raise InstallError('HMI 数据目录为只读，无法安装。')
 
 
 def find_gateway(nbt_host, timeout=3.0):
@@ -307,7 +269,7 @@ def find_gateway(nbt_host, timeout=3.0):
 
 def install(nbt, log, root='', force=False, gateway=''):
     manifest = load_manifest()
-    log('Package %s, %d files' % (manifest.get('version', '?'), len(manifest['files'])))
+    log('安装包 %s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
     preflight(nbt, log, root)
     nbt.run("chmod 700 '%s'" % (root + RT_DIR))
     # the manifest of the plugin goes last: the HMI must never see a half package
@@ -323,12 +285,12 @@ def install(nbt, log, root='', force=False, gateway=''):
         name = entry['target'].split('/')[-1]
         if sums.get(target) == (posix_cksum(entry['data']), len(entry['data'])):
             nbt.run("chmod %s '%s'" % (entry['mode'], target))
-            log('  same  %-46s %8d bytes' % (name, len(entry['data'])))
+            log('  已一致  %-46s %8d 字节' % (name, len(entry['data'])))
             skipped += 1
             continue
-        log('  write %-46s %8d bytes' % (name, len(entry['data'])))
+        log('  写入    %-46s %8d 字节' % (name, len(entry['data'])))
         nbt.put(entry['data'], target, entry['mode'])
-    log('  %d of %d files unchanged, not written again' % (skipped, len(files)))
+    log('  %d / %d 个文件内容一致，已跳过重复写入' % (skipped, len(files)))
     dpi = root + RT_DIR + '/vid.dpi'
     nbt.run("test -f '%s' || echo 100 > '%s'" % (dpi, dpi))
     nbt.run("rm -f '%s/disabled'" % (root + RT_DIR))
@@ -354,19 +316,19 @@ def install(nbt, log, root='', force=False, gateway=''):
 def uninstall(nbt, log, root=''):
     preflight_root = root + '/var/opt/hmi/data/rw'
     if nbt.run("test -d '%s'" % preflight_root, check=False)[0] != 0:
-        raise InstallError('HMI data directory not found.')
+        raise InstallError('未找到 HMI 数据目录。')
     nbt.run("test -d '%s' && touch '%s/disabled'" % (root + RT_DIR, root + RT_DIR), check=False)
     if not root:
-        log('  stopping the Android Auto service')
+        log('  正在停止 CarPlay / Android Auto 服务')
         nbt.run('slay -f -Q -s TERM native_service', check=False)
         nbt.run('slay -f -Q -s TERM nbt_cluster', check=False)     # hides its cluster graphics on exit
         time.sleep(3)
     for directory in (PLUGIN_DIR, RT_DIR):
         nbt.run("rm -r '%s'" % (root + directory), check=False)
         still = nbt.run("test -e '%s'" % (root + directory), check=False)[0] == 0
-        log('  %s %s' % ('NOT removed' if still else 'removed', directory))
+        log('  %s %s' % ('移除失败' if still else '已移除', directory))
         if still:
-            raise InstallError('Could not remove ' + directory)
+            raise InstallError('无法移除：' + directory)
     log(tr('done_uninstall'))
 
 
@@ -389,7 +351,7 @@ def save_logs(nbt, log, target_zip, root=''):
         _, data, _ = nbt.run('uname -a; ls -l %s %s; pidin 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine'
                              % (root + RT_DIR, root + PLUGIN_DIR), check=False)
         archive.writestr('overview.txt', data)
-    log('%d files saved: %s' % (count, target_zip))
+    log('已保存 %d 个文件：%s' % (count, target_zip))
 
 
 def reboot(nbt, log):
@@ -409,7 +371,7 @@ def reboot(nbt, log):
             if code != 0:
                 err = channel.recv_stderr(65536) if channel.recv_stderr_ready() else b''
                 out = channel.recv(65536) if channel.recv_ready() else b''
-                raise InstallError('nbt_reset failed (%d): %s' % (code, (out + err).decode('utf-8', 'replace')))
+                raise InstallError('车机重启失败（%d）：%s' % (code, (out + err).decode('utf-8', 'replace')))
             break
         if channel.closed or not transport.is_active():
             break
@@ -505,7 +467,7 @@ def run_gui(args):
         try:
             port = int(fields['port'].get())
         except ValueError:
-            messagebox.showerror(tr('error'), 'Port?')
+            messagebox.showerror(tr('error'), '请输入有效的端口号。')
             return
         host, user, password = fields['host'].get().strip(), fields['user'].get().strip(), fields['password'].get()
         try:
@@ -564,7 +526,8 @@ def run_gui(args):
             start('uninstall')
 
     def do_logs():
-        target = filedialog.asksaveasfilename(defaultextension='.zip',
+        target = filedialog.asksaveasfilename(title='保存诊断日志', defaultextension='.zip',
+                                              filetypes=[('ZIP 压缩文件', '*.zip')],
                                               initialfile='nbt-aa-logs-%s.zip' % time.strftime('%Y%m%d-%H%M%S'))
         if target:
             start('logs', target)
@@ -576,25 +539,39 @@ def run_gui(args):
         widgets.append(button)
     try:
         manifest = json.loads((payload_dir() / 'manifest.json').read_text(encoding='utf-8'))
-        log('Package: %s (%d files)' % (manifest.get('version', '?'), len(manifest['files'])))
+        log('安装包：%s（%d 个文件）' % (manifest.get('version', '?'), len(manifest['files'])))
     except Exception as exc:
-        log('%s: payload: %s' % (tr('error'), exc))
+        log('%s：安装文件：%s' % (tr('error'), exc))
     if paramiko is None:
         log(tr('no_paramiko'))
     pump()
     root.mainloop()
 
 
+class ChineseArgumentParser(argparse.ArgumentParser):
+    def format_usage(self):
+        return super().format_usage().replace('usage: ', '用法：', 1)
+
+    def format_help(self):
+        return super().format_help().replace('usage: ', '用法：', 1)
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, '%s：参数无效，请使用 --help 查看参数说明。\n' % self.prog)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=APP_NAME)
-    parser.add_argument('--cli', choices=['install', 'uninstall', 'logs', 'reboot'], help='run without a window')
+    parser = ChineseArgumentParser(description=APP_NAME, add_help=False,
+                                     usage='%(prog)s [选项]')
+    parser._optionals.title = '选项'
+    parser.add_argument('-h', '--help', action='help', help='显示帮助信息并退出')
+    parser.add_argument('--cli', choices=['install', 'uninstall', 'logs', 'reboot'], help='使用命令行操作')
     parser.add_argument('--host', default=DEFAULT_HOST)
     parser.add_argument('--port', type=int, default=22)
     parser.add_argument('--user', default='root')
-    parser.add_argument('--output', help='logs: target zip file')
-    parser.add_argument('--force', action='store_true', help='install: write every file, also the unchanged ones')
-    parser.add_argument('--gateway', default='', help='install: IP address of the car\'s gateway for "Restart system" '
-                                                      '(default: searched)')
+    parser.add_argument('--output', help='logs：日志 ZIP 文件的保存路径')
+    parser.add_argument('--force', action='store_true', help='install：重新写入所有文件')
+    parser.add_argument('--gateway', default='', help='install：用于重启车机的车辆网关 IP 地址（默认自动搜索）')
     # development only: key login and installing below a test directory (e.g. in a QNX build VM)
     parser.add_argument('--key', help=argparse.SUPPRESS)
     parser.add_argument('--root', default='', help=argparse.SUPPRESS)

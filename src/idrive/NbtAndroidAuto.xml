@@ -591,66 +591,66 @@
     <hmiStates>
       <hmiState id="10" textModel="759" text="CarPlay / Android Auto">
         <components>
-          <button id="801" action="701" model="750" text="Use CarPlay or Android Auto"/>
-          <checkbox id="802" action="702" model="790" text="Connect automatically"/>
-          <checkbox id="803" action="703" model="791" textModel="757" text="Listen to audio"/>
-          <button id="804" action="704" model="751" text="Settings"/>
+          <button id="801" action="701" model="750" text="进入 CarPlay 或 Android Auto"/>
+          <checkbox id="802" action="702" model="790" text="自动连接"/>
+          <checkbox id="803" action="703" model="791" textModel="757" text="播放手机声音"/>
+          <button id="804" action="704" model="751" text="设置"/>
         </components>
       </hmiState>
       <!-- "Use ..." without a session: the status line; the plugin asks native_service for the phone and moves on to 13
            when the session runs -->
       <hmiState id="14" parentId="10" textModel="759" text="CarPlay / Android Auto">
         <components>
-          <label id="811" model="4" text="Connect phone via USB"><properties><property id="2" value="false"/></properties></label>
+          <label id="811" model="4" text="请通过 USB 连接手机"><properties><property id="2" value="false"/></properties></label>
         </components>
       </hmiState>
       <!-- * = applies after a reboot -->
-      <hmiState id="40" parentId="10" textModel="751" text="Settings">
+      <hmiState id="40" parentId="10" textModel="751" text="设置">
         <components>
           <!-- the first two as on page 10, for OPTION in Android Auto / CarPlay (same actions and models) -->
-          <checkbox id="827" action="702" model="790" text="Connect automatically"/>
-          <checkbox id="828" action="703" model="791" textModel="757" text="Listen to audio"/>
-          <checkbox id="822" action="712" model="793" text="Hold BACK to show"/>
-          <checkbox id="823" action="713" model="794" text="Show info overlay"/>
-          <button id="826" action="716" model="753" text="Reset"/>
-          <button id="825" action="715" model="752" text="Advanced"/>
+          <checkbox id="827" action="702" model="790" text="自动连接"/>
+          <checkbox id="828" action="703" model="791" textModel="757" text="播放手机声音"/>
+          <checkbox id="822" action="712" model="793" text="长按返回键显示投屏"/>
+          <checkbox id="823" action="713" model="794" text="显示信息浮窗"/>
+          <button id="826" action="716" model="753" text="恢复默认设置"/>
+          <button id="825" action="715" model="752" text="高级设置"/>
         </components>
       </hmiState>
-      <hmiState id="42" parentId="40" textModel="752" text="Advanced">
+      <hmiState id="42" parentId="40" textModel="752" text="高级设置">
         <components>
-          <checkbox id="821" action="711" model="792" text="Full screen display *"/>
-          <checkbox id="831" action="721" model="796" text="Use software decoder *"/>
-          <checkbox id="832" action="722" model="797" text="Limit frame rate *"/>
-          <checkbox id="833" action="723" model="798" text="Show frame rate"/>
-          <checkbox id="834" action="724" model="799" text="Display volume changes"/>
-          <checkbox id="824" action="714" model="795" text="Use large info overlay"/>
+          <checkbox id="821" action="711" model="792" text="全屏显示 *"/>
+          <checkbox id="831" action="721" model="796" text="使用软件解码 *"/>
+          <checkbox id="832" action="722" model="797" text="限制为 30 帧 *"/>
+          <checkbox id="833" action="723" model="798" text="显示帧率"/>
+          <checkbox id="834" action="724" model="799" text="显示音量变化"/>
+          <checkbox id="824" action="714" model="795" text="使用大号信息浮窗"/>
           <!-- when a session ends, the audio source it started on comes back (nbt_knob) -->
-          <checkbox id="836" action="733" model="786" text="Restore audio source"/>
+          <checkbox id="836" action="733" model="786" text="断开后恢复原音源"/>
           <!-- the picture stays hidden (nbt_decoder), to watch what iDrive does on our pages -->
-          <checkbox id="835" action="725" model="789" text="Debug interaction"/>
-          <button id="86" action="80" model="82" text="Reboot"/>
+          <checkbox id="835" action="725" model="789" text="调试交互（隐藏投屏）"/>
+          <button id="86" action="80" model="82" text="重启车机"/>
         </components>
       </hmiState>
-      <hmiState id="44" parentId="40" textModel="753" text="Reset">
+      <hmiState id="44" parentId="40" textModel="753" text="恢复默认设置">
         <components>
           <!-- grey, as iDrive's own question texts: the label disabled (RHMI property 1 = enabled) and not selectable (2) -->
-          <label id="841" model="754" text="Reset all values?"><properties><property id="1" value="false"/><property id="2" value="false"/></properties></label>
-          <button id="842" action="731" model="755" text="Yes"/>
-          <button id="843" action="732" model="756" text="No"/>
+          <label id="841" model="754" text="恢复所有设置为默认值？"><properties><property id="1" value="false"/><property id="2" value="false"/></properties></label>
+          <button id="842" action="731" model="755" text="是"/>
+          <button id="843" action="732" model="756" text="否"/>
         </components>
       </hmiState>
-      <hmiState id="33" parentId="42" textModel="82" text="Reboot">
+      <hmiState id="33" parentId="42" textModel="82" text="重启车机">
         <components>
           <!-- grey, as page 44's question -->
-          <label id="87" model="83" text="Reboot head unit now?"><properties><property id="1" value="false"/><property id="2" value="false"/></properties></label>
-          <button id="88" action="81" model="755" text="Yes"/>
-          <button id="844" action="734" model="756" text="No"/>
+          <label id="87" model="83" text="立即重启车机？"><properties><property id="1" value="false"/><property id="2" value="false"/></properties></label>
+          <button id="88" action="81" model="755" text="是"/>
+          <button id="844" action="734" model="756" text="否"/>
         </components>
       </hmiState>
       <!-- nothing selectable: reaching it starts the restart; model 85 shows the result -->
-      <hmiState id="34" parentId="33" textModel="82" text="Reboot">
+      <hmiState id="34" parentId="33" textModel="82" text="重启车机">
         <components>
-          <label id="89" model="85" text="Restarting ..."/>
+          <label id="89" model="85" text="正在重启…"/>
         </components>
       </hmiState>
       <!-- hold state 13 (2026-11-28: iDrive's TerminalUI page type, as the stock TerminalUIApp's state 3; the plugin
@@ -660,12 +660,12 @@
       <!-- textModel 759: the title of iDrive's option panel (CarPlay / Android Auto; without it the panel said "CD/DVD") -->
       <terminalUI action="726" id="13" textModel="759">
         <components>
-          <label id="41" model="4" text="Connect phone via USB"/>
+          <label id="41" model="4" text="请通过 USB 连接手机"/>
         </components>
         <!-- OPTION in Android Auto / CarPlay (user 2026-11-28): iDrive's option panel of this state (as hmiStates'
              optionComponents in BMW's RHMI layouts), only Settings: page 40, BACK there goes back to the picture -->
         <optionComponents>
-          <button id="829" action="704" model="758" text="Settings"/>
+          <button id="829" action="704" model="758" text="设置"/>
         </optionComponents>
       </terminalUI>
     </hmiStates>
