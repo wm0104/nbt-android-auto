@@ -3,6 +3,7 @@
 # "Building on GitHub"). On the default branch it also publishes a release: the Windows installer (.exe, double-click)
 # and the Python installer with its payload (ZIP), no sources (GitHub adds its source archives itself), described by the
 # commits since the previous release.
+# The zh-cn branch packages the Chinese installers as workflow artifacts.
 #
 # Everything build_all.py needs in local/ comes from one encrypted archive, local.7z: the same files as on a PC
 # (QNX650/, qnxconfig/, hmi-libs/, pem/, password.txt). Two secrets (Settings > Secrets and variables > Actions >
@@ -64,9 +65,9 @@ jobs:
           rm -rf "$RUNNER_TEMP/local"
           ls local local/hmi-libs
 
-      - name: Release version
+      - name: Package version
         id: version
-        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/zh-cn'
         run: |
           echo "version=$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
 
@@ -116,8 +117,16 @@ jobs:
           ./installer/build_windows.ps1 -Python (Get-Command python).Source
           Move-Item installer/dist/NBT-AndroidAuto-Installer.exe "release/NBT-AndroidAuto-Installer-${{ steps.version.outputs.version }}.exe"
 
+      - name: Upload Chinese installers
+        if: github.ref == 'refs/heads/zh-cn'
+        uses: actions/upload-artifact@v6
+        with:
+          name: nbt-android-auto-zh-CN-${{ github.run_number }}-${{ steps.short.outputs.sha }}
+          path: release/*
+          if-no-files-found: error
+
       - name: Release
-        if: steps.version.outputs.version
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
