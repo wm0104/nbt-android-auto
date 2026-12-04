@@ -8,10 +8,15 @@
  * per block from us, as xcertplay / LIVI; a block of a multiple of 512 bytes gets one pad byte so it ends with a
  * short USB packet). Incoming blocks are cut into frames and handed to lwIP. --pcap FILE writes every frame both
  * ways (Wireshark).
+ * Outgoing blocks are queued by lwIP's thread (link_output, under lwIP's core lock) and written to USB by a sender
+ * thread: a slow iPhone delays only its own frames, not lwIP's timers, ACKs and other sockets. A full queue drops
+ * the frame (TCP sends it again). Until 2026-12-03 link_output wrote to USB itself, inside lwIP's thread, waiting up
+ * to 1 s per frame. From the GPL fork of this code ("Modified by OrpheeGT"). Not car-tested.
  */
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include "cp_clock.h"
 #include "lwip/etharp.h"
 #include "lwip/ethip6.h"
 #include "lwip/ip6_addr.h"
@@ -29,8 +34,20 @@ static struct netif g_netif;
 static unsigned char g_mac[6];
 static ncm_send_fn g_send;
 static void* g_ctx;
-static pthread_mutex_t g_tx = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_seq;
+
+/* the send queue: link_output fills slot (head + count) % TXQ, the sender empties slot head */
+#define NTB_HEAD 28u          /* NTH16 (12) + NDP16 with one datagram and its terminator (16) */
+#define FRAME_MAX 1600u
+#define TXQ 128u   /* two full TCP send buffers (TCP_SND_BUF 64 KiB, MSS 1440) and their ACKs */
+static struct {
+    unsigned char b[NTB_HEAD + FRAME_MAX + 1];
+    unsigned n;
+} g_txq[TXQ];
+static unsigned g_tx_head, g_tx_count;
+static unsigned long long g_tx_dropped;
+static pthread_mutex_t g_tx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_tx_c;
 static char g_address[64];
 static unsigned char g_rx[65536 + 2048];
 static unsigned g_rxn;
@@ -60,9 +77,10 @@ void ncm_pcap(const char* path)
 static void pcap_frame(const unsigned char* f, unsigned n)
 {
     unsigned char h[16];
-    const long long t = ms_now();
+    long long t;
     if (!g_pcap)
-        return;
+        return;   /* before the clock: no clock_gettime per Ethernet frame without a capture */
+    t = ms_now();
     put32le(h, (unsigned)(t / 1000));
     put32le(h + 4, (unsigned)(t % 1000) * 1000);
     put32le(h + 8, n);
@@ -74,20 +92,26 @@ static void pcap_frame(const unsigned char* f, unsigned n)
     pthread_mutex_unlock(&g_pcap_m);
 }
 
-/* lwIP -> USB: one frame in one NTB16 block */
+/* lwIP -> queue: one frame in one NTB16 block */
 static err_t link_output(struct netif* netif, struct pbuf* p)
 {
-    unsigned char block[28 + 1600];
+    unsigned char* block;
     const unsigned n = p->tot_len;
     unsigned len;
-    int r;
     (void)netif;
-    if (n > 1600)
+    if (n > FRAME_MAX)
         return ERR_BUF;
-    pbuf_copy_partial(p, block + 28, (u16_t)n, 0);
-    pcap_frame(block + 28, n);
-    len = 28 + n;
     pthread_mutex_lock(&g_tx);
+    if (g_tx_count == TXQ) {
+        if (g_tx_dropped++ < 5)
+            say("ncm: send queue full (the iPhone does not take its frames): frame dropped");
+        pthread_mutex_unlock(&g_tx);
+        return ERR_MEM;
+    }
+    block = g_txq[(g_tx_head + g_tx_count) % TXQ].b;
+    pbuf_copy_partial(p, block + NTB_HEAD, (u16_t)n, 0);
+    pcap_frame(block + NTB_HEAD, n);
+    len = NTB_HEAD + n;
     put32le(block, NTH16);
     put16le(block + 4, 12);
     put16le(block + 6, g_seq++ & 0xffff);
@@ -96,18 +120,51 @@ static err_t link_output(struct netif* netif, struct pbuf* p)
     put32le(block + 12, NDP16);
     put16le(block + 16, 16);
     put16le(block + 18, 0);
-    put16le(block + 20, 28);
+    put16le(block + 20, NTB_HEAD);
     put16le(block + 22, n);
     put16le(block + 24, 0);
     put16le(block + 26, 0);
     if (len % 512 == 0)
         block[len++] = 0;
-    r = g_send(g_ctx, block, len);
-    ++g_frames_out;
+    g_txq[(g_tx_head + g_tx_count) % TXQ].n = len;
+    ++g_tx_count;
+    pthread_cond_signal(&g_tx_c);
     pthread_mutex_unlock(&g_tx);
-    if (g_frames_out == 1)
-        say("ncm: first frame out (%u bytes)", n);
-    return r ? ERR_IF : ERR_OK;
+    return ERR_OK;
+}
+
+/* queue -> USB, in order. The slot being sent stays out of link_output's reach until it is done. */
+static void* sender(void* arg)
+{
+    unsigned long long errors = 0;
+    (void)arg;
+    pthread_mutex_lock(&g_tx);
+    while (!g_stop) {
+        unsigned char* block;
+        unsigned len;
+        int r;
+        if (!g_tx_count) {
+            struct timespec t;
+            deadline_mono(&t, 500);   /* g_stop seen within 0.5 s */
+            pthread_cond_timedwait(&g_tx_c, &g_tx, &t);
+            continue;
+        }
+        block = g_txq[g_tx_head].b;
+        len = g_txq[g_tx_head].n;
+        pthread_mutex_unlock(&g_tx);
+        r = g_send(g_ctx, block, len);
+        pthread_mutex_lock(&g_tx);
+        g_tx_head = (g_tx_head + 1) % TXQ;
+        --g_tx_count;
+        if (r)
+            ++errors;
+        if (++g_frames_out == 1)
+            say("ncm: first frame out (%u bytes)", len - NTB_HEAD);
+    }
+    pthread_mutex_unlock(&g_tx);
+    if (errors || g_tx_dropped)
+        say("ncm: sender over: %llu send errors, %llu frames dropped (queue full)", errors, g_tx_dropped);
+    return 0;
 }
 
 static err_t netif_setup(struct netif* netif)
@@ -125,9 +182,16 @@ static err_t netif_setup(struct netif* netif)
 
 int ncm_start(const unsigned char mac[6], ncm_send_fn send, void* ctx)
 {
+    pthread_t t;
     memcpy(g_mac, mac, 6);
     g_send = send;
     g_ctx = ctx;
+    cond_init_mono(&g_tx_c);
+    if (pthread_create(&t, 0, sender, 0)) {
+        say("ncm: no sender thread");
+        return -1;
+    }
+    pthread_detach(t);
     LOCK_TCPIP_CORE();
     if (!netif_add_noaddr(&g_netif, 0, netif_setup, tcpip_input)) {
         UNLOCK_TCPIP_CORE();

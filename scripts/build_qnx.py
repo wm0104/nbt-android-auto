@@ -311,7 +311,8 @@ LWIP = ["core/init.c", "core/def.c", "core/inet_chksum.c", "core/ip.c", "core/me
         "core/ipv6/ip6_frag.c", "core/ipv6/mld6.c", "core/ipv6/nd6.c", "api/api_lib.c", "api/api_msg.c", "api/err.c",
         "api/netbuf.c", "api/sockets.c", "api/tcpip.c", "netif/ethernet.c"]
 CARPLAY = ["nbt_carplay", "cp_util", "cp_acp", "cp_usb", "cp_lockdown", "cp_iap2", "cp_ncm", "cp_net_lwip", "cp_bplist",
-           "cp_crypto", "cp_airplay", "cp_screen", "cp_audio", "cp_codec", "cp_mic", "cp_input", "lwip_port/sys_arch"]
+           "cp_crypto", "cp_airplay", "cp_screen", "cp_audio", "cp_codec", "cp_mic", "cp_input", "cp_tel",
+           "cp_callplan", "lwip_port/sys_arch"]
 
 
 def carplay(b, tlsinc, tlslibs):
@@ -413,6 +414,9 @@ def compile_all(b, work, out, hmi_libs):
                 (b.cxx("-Iref", "nbt_hwvideo.cpp", *ref, "-o", o("nbt_hwvideo")), knob),
                 (b.cxx("-Iref", "nbt_cluster.cpp", *ref, "-o", o("nbt_cluster"), "-lm"), knob),
                 (b.cxx("-Iref", "nbt_key.cpp", *ref, "-o", o("nbt_key")), knob)])
+
+    b.section("nbt_hmi_peek (test: reads values of the running HMI, docs/PARKING-RETURN.md)")
+    b.must(b.cc("-O2", "-Wall", "-Wextra", (w / "src/idrive/nbt_hmi_peek.c").as_posix(), "-o", o("nbt_hmi_peek")), w)
 
     b.section("nbt_a2i_beep (test: beeps into an io-amp input)")
     b.must(b.cc("-Wall", (a / "audio/nbt_a2i_beep.c").as_posix(), "-o", o("nbt_a2i_beep"), "-lm"), w)

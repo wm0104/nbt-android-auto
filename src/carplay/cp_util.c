@@ -15,6 +15,7 @@
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "cp.h"
+#include "cp_clock.h"
 
 static pthread_mutex_t g_log = PTHREAD_MUTEX_INITIALIZER;
 
@@ -49,6 +50,27 @@ long long ms_now(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+/* cp_clock.h: a condition variable on CLOCK_MONOTONIC, and its deadlines */
+void cond_init_mono(pthread_cond_t* c)
+{
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+}
+
+void deadline_mono(struct timespec* t, unsigned ms)
+{
+    clock_gettime(CLOCK_MONOTONIC, t);
+    t->tv_sec += ms / 1000;
+    t->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (t->tv_nsec >= 1000000000L) {
+        t->tv_nsec -= 1000000000L;
+        ++t->tv_sec;
+    }
 }
 
 void sleep_ms(unsigned ms)

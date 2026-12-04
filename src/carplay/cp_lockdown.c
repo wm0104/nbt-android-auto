@@ -237,7 +237,8 @@ static int tcp_take(struct tcpc* c, unsigned char* out, unsigned n, unsigned ms)
 
 struct stream {
     struct tcpc* c;
-    int tls;
+    int tls;        /* the handshake is done: reads and writes go through TLS */
+    int tls_made;   /* ssl and conf are initialised: stream_free() frees them */
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
 };
@@ -278,11 +279,24 @@ static void tls_error(const char* what, int r)
     say("tls: %s: -0x%04x %s", what, (unsigned)-r, e);
 }
 
-static int stream_tls(struct stream* s, mbedtls_x509_crt* cert, mbedtls_pk_context* key)
+/* The TLS contexts of a stream are freed (2026-12-03; before, never: a failed handshake, a new session after the
+ * iPhone forgot us and the end of the run left them allocated), as in the GPL fork of this code ("Modified by
+ * OrpheeGT"). A stream that never had TLS (tls_made 0, also a zeroed one) is left alone. */
+static void stream_free(struct stream* s)
+{
+    if (!s->tls_made)
+        return;
+    mbedtls_ssl_free(&s->ssl);
+    mbedtls_ssl_config_free(&s->conf);
+    s->tls = s->tls_made = 0;
+}
+
+static int stream_tls_setup(struct stream* s, mbedtls_x509_crt* cert, mbedtls_pk_context* key)
 {
     int r;
     mbedtls_ssl_init(&s->ssl);
     mbedtls_ssl_config_init(&s->conf);
+    s->tls_made = 1;
     r = mbedtls_ssl_config_defaults(&s->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                     MBEDTLS_SSL_PRESET_DEFAULT);
     if (r) {
@@ -308,6 +322,14 @@ static int stream_tls(struct stream* s, mbedtls_x509_crt* cert, mbedtls_pk_conte
     s->tls = 1;
     say("tls: %s, %s", mbedtls_ssl_get_version(&s->ssl), mbedtls_ssl_get_ciphersuite(&s->ssl));
     return 0;
+}
+
+static int stream_tls(struct stream* s, mbedtls_x509_crt* cert, mbedtls_pk_context* key)
+{
+    if (!stream_tls_setup(s, cert, key))
+        return 0;
+    stream_free(s);
+    return -1;
 }
 
 int stream_write(struct stream* s, const unsigned char* b, unsigned n)
@@ -725,6 +747,7 @@ static mbedtls_pk_context g_key;
 static int start_session(void)
 {
     char body[512], value[256];
+    stream_free(&g_session);   /* a session of an earlier attempt */
     if (lockdown_connect(&g_session))
         return -1;
     snprintf(body, sizeof(body),
@@ -806,6 +829,7 @@ int carkit_connect(struct usb* u, struct stream** out)
         if (pair_identity(&g_cert, &g_key))
             return -1;
     }
+    stream_free(&g_carkit);
     memset(&g_carkit, 0, sizeof(g_carkit));
     g_carkit.c = tcp_open(1, port);
     if (!g_carkit.c || (ssl && stream_tls(&g_carkit, &g_cert, &g_key)))
@@ -820,4 +844,10 @@ void carkit_close(void)
     unsigned i;
     for (i = 0; i < 3; ++i)
         tcp_close(&g_tc[i]);
+    stream_free(&g_carkit);
+    stream_free(&g_session);
+    mbedtls_x509_crt_free(&g_cert);
+    mbedtls_pk_free(&g_key);
+    mbedtls_x509_crt_init(&g_cert);   /* empty again (raw.p 0): carkit_connect may run once more */
+    mbedtls_pk_init(&g_key);
 }

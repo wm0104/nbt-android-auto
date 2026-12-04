@@ -7,6 +7,10 @@
  * 2^n bytes (1, 2, 4 unsigned; 8 signed; 16 = 128-bit), 2n real, 4n data, 5n ASCII string, 6n UTF-16BE string, An
  * array, Dn dictionary (keys, then values); n = 15: the count follows as an integer object.
  * As xcertplay's encoder, negative integers are written as reals.
+ * Strings outside the BMP (an emoji in an iPhone's name) are UTF-16 surrogate pairs <-> 4-byte UTF-8 both ways; a count
+ * larger than the data it describes, and more than BP_MAX_OBJECTS objects (shared references are decoded each time
+ * they are used), make the plist unreadable instead of overrunning a buffer or expanding without end (2026-12-03,
+ * from the GPL fork of this code, "Modified by OrpheeGT"). Host test: test_bplist_host.c.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -357,7 +361,16 @@ static void emit_string(struct out* o, const char* s, unsigned n)
         for (i = 0; i < n;) {
             const unsigned char c = (unsigned char)s[i];
             unsigned cp = c;
-            if (c >= 0xe0 && i + 2 < n) {
+            if (c >= 0xf0 && i + 3 < n) {   /* outside the BMP (emoji): a UTF-16 surrogate pair */
+                cp = (c & 0x07) << 18 | ((unsigned char)s[i + 1] & 0x3f) << 12 | ((unsigned char)s[i + 2] & 0x3f) << 6 |
+                     ((unsigned char)s[i + 3] & 0x3f);
+                i += 4;
+                if (cp >= 0x10000 && cp <= 0x10ffff) {
+                    cp -= 0x10000;
+                    u[units++] = (unsigned short)(0xd800 | cp >> 10);
+                    cp = 0xdc00 | (cp & 0x3ff);
+                }
+            } else if (c >= 0xe0 && i + 2 < n) {
                 cp = (c & 0x0f) << 12 | ((unsigned char)s[i + 1] & 0x3f) << 6 | ((unsigned char)s[i + 2] & 0x3f);
                 i += 3;
             } else if (c >= 0xc0 && i + 1 < n) {
@@ -465,7 +478,12 @@ struct dec {
     unsigned n;
     unsigned offsize, refsize;
     unsigned long long count, table;
+    unsigned budget;   /* objects still allowed (shared references are decoded each time they are used) */
 };
+
+/* ~200 bytes of arrays referencing the next one twice expanded to 2^32 objects; real plists from the
+ * iPhone have a few hundred */
+#define BP_MAX_OBJECTS 65536u
 
 static unsigned long long be(const unsigned char* p, unsigned bytes)
 {
@@ -491,17 +509,103 @@ static int count_of(struct dec* d, unsigned low, unsigned* p, unsigned* count)
     bytes = 1u << (d->b[*p] & 0x0f);
     if (bytes > 8 || *p + 1 + bytes > d->n)
         return -1;
-    *count = (unsigned)be(d->b + *p + 1, bytes);
+    {
+        /* a 64-bit count cut to 32 bits made `p + count` wrap (0xFFFFFFFF -> malloc(0) + 4 GB copy);
+         * no count can exceed the data it describes */
+        const unsigned long long c = be(d->b + *p + 1, bytes);
+        if (c > d->n)
+            return -1;
+        *count = (unsigned)c;
+    }
     *p += 1 + bytes;
     return 0;
 }
 
+/* object(): a UTF-16BE string (marker low nibble `low`, data from p) to UTF-8; a surrogate pair -> 4 bytes (as
+ * many as its two units would take) */
+static struct bp* utf16_string(struct dec* d, unsigned p, unsigned low)
+{
+    unsigned count, i;
+    struct bp* v;
+    unsigned k = 0;
+    if (count_of(d, low, &p, &count) || (unsigned long long)p + 2ull * count > d->n)
+        return 0;
+    v = make(BP_STR);
+    if (!v || !(v->s = (char*)malloc(3 * count + 1))) {
+        free(v);
+        return 0;
+    }
+    for (i = 0; i < count; ++i) {
+        const unsigned c = (unsigned)be(d->b + p + 2 * i, 2);
+        const unsigned c2 = i + 1 < count ? (unsigned)be(d->b + p + 2 * i + 2, 2) : 0;
+        if (c >= 0xd800 && c < 0xdc00 && c2 >= 0xdc00 && c2 < 0xe000) {
+            const unsigned cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+            v->s[k++] = (char)(0xf0 | cp >> 18);
+            v->s[k++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+            v->s[k++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+            v->s[k++] = (char)(0x80 | (cp & 0x3f));
+            ++i;
+        } else if (c < 0x80)
+            v->s[k++] = (char)c;
+        else if (c < 0x800) {
+            v->s[k++] = (char)(0xc0 | c >> 6);
+            v->s[k++] = (char)(0x80 | (c & 0x3f));
+        } else {
+            v->s[k++] = (char)(0xe0 | c >> 12);
+            v->s[k++] = (char)(0x80 | ((c >> 6) & 0x3f));
+            v->s[k++] = (char)(0x80 | (c & 0x3f));
+        }
+    }
+    v->s[k] = 0;
+    v->n = k;
+    return v;
+}
+
+/* object(): an array (type 0xa) or a dict (0xd) of references, each object decoded one level deeper */
+static struct bp* container(struct dec* d, unsigned p, unsigned type, unsigned low, int depth)
+{
+    unsigned count, i;
+    struct bp* v;
+    const unsigned per = type == 0xd ? 2 : 1;
+    if (count_of(d, low, &p, &count) || p + (unsigned long long)count * per * d->refsize > d->n)
+        return 0;
+    v = make(type == 0xd ? BP_DICT : BP_ARRAY);
+    if (!v)
+        return 0;
+    for (i = 0; i < count; ++i) {
+        struct bp* item;
+        if (type == 0xd) {
+            struct bp* key = object(d, be(d->b + p + i * d->refsize, d->refsize), depth + 1);
+            if (!key || key->type != BP_STR) {
+                bp_free(key);
+                bp_free(v);
+                return 0;
+            }
+            item = object(d, be(d->b + p + (count + i) * d->refsize, d->refsize), depth + 1);
+            if (!item || !bp_set(v, key->s, item)) {
+                bp_free(key);
+                bp_free(v);
+                return 0;
+            }
+            bp_free(key);
+        } else {
+            item = object(d, be(d->b + p + i * d->refsize, d->refsize), depth + 1);
+            if (!item || !bp_add(v, item)) {
+                bp_free(v);
+                return 0;
+            }
+        }
+    }
+    return v;
+}
+
 static struct bp* object(struct dec* d, unsigned long long index, int depth)
 {
-    unsigned p, type, low, count, i;
+    unsigned p, type, low, count;
     struct bp* v = 0;
-    if (depth > 32 || index >= d->count)
+    if (depth > 32 || index >= d->count || !d->budget)
         return 0;
+    --d->budget;
     {
         const unsigned long long at = d->table + index * d->offsize;
         if (at + d->offsize > d->n)
@@ -558,11 +662,11 @@ static struct bp* object(struct dec* d, unsigned long long index, int depth)
             return bp_real(r);
         }
     case 0x4:
-        if (count_of(d, low, &p, &count) || p + count > d->n)
+        if (count_of(d, low, &p, &count) || (unsigned long long)p + count > d->n)
             return 0;
         return bp_data(d->b + p, count);
     case 0x5:
-        if (count_of(d, low, &p, &count) || p + count > d->n)
+        if (count_of(d, low, &p, &count) || (unsigned long long)p + count > d->n)
             return 0;
         v = make(BP_STR);
         if (!v || !(v->s = (char*)malloc(count + 1))) {
@@ -573,66 +677,11 @@ static struct bp* object(struct dec* d, unsigned long long index, int depth)
         v->s[count] = 0;
         v->n = count;
         return v;
-    case 0x6: {   /* UTF-16BE to UTF-8 (BMP) */
-        unsigned k = 0;
-        if (count_of(d, low, &p, &count) || p + 2ull * count > d->n)
-            return 0;
-        v = make(BP_STR);
-        if (!v || !(v->s = (char*)malloc(3 * count + 1))) {
-            free(v);
-            return 0;
-        }
-        for (i = 0; i < count; ++i) {
-            const unsigned c = (unsigned)be(d->b + p + 2 * i, 2);
-            if (c < 0x80)
-                v->s[k++] = (char)c;
-            else if (c < 0x800) {
-                v->s[k++] = (char)(0xc0 | c >> 6);
-                v->s[k++] = (char)(0x80 | (c & 0x3f));
-            } else {
-                v->s[k++] = (char)(0xe0 | c >> 12);
-                v->s[k++] = (char)(0x80 | ((c >> 6) & 0x3f));
-                v->s[k++] = (char)(0x80 | (c & 0x3f));
-            }
-        }
-        v->s[k] = 0;
-        v->n = k;
-        return v;
-    }
+    case 0x6:
+        return utf16_string(d, p, low);
     case 0xa:
-    case 0xd: {
-        const unsigned per = type == 0xd ? 2 : 1;
-        if (count_of(d, low, &p, &count) || p + (unsigned long long)count * per * d->refsize > d->n)
-            return 0;
-        v = make(type == 0xd ? BP_DICT : BP_ARRAY);
-        if (!v)
-            return 0;
-        for (i = 0; i < count; ++i) {
-            struct bp* item;
-            if (type == 0xd) {
-                struct bp* key = object(d, be(d->b + p + i * d->refsize, d->refsize), depth + 1);
-                if (!key || key->type != BP_STR) {
-                    bp_free(key);
-                    bp_free(v);
-                    return 0;
-                }
-                item = object(d, be(d->b + p + (count + i) * d->refsize, d->refsize), depth + 1);
-                if (!item || !bp_set(v, key->s, item)) {
-                    bp_free(key);
-                    bp_free(v);
-                    return 0;
-                }
-                bp_free(key);
-            } else {
-                item = object(d, be(d->b + p + i * d->refsize, d->refsize), depth + 1);
-                if (!item || !bp_add(v, item)) {
-                    bp_free(v);
-                    return 0;
-                }
-            }
-        }
-        return v;
-    }
+    case 0xd:
+        return container(d, p, type, low, depth);
     default:
         return 0;
     }
@@ -653,6 +702,7 @@ struct bp* bp_decode(const void* data, unsigned n)
     d.count = be(t + 8, 8);
     top = be(t + 16, 8);
     d.table = be(t + 24, 8);
+    d.budget = BP_MAX_OBJECTS;
     if (!d.offsize || d.offsize > 8 || !d.refsize || d.refsize > 8 || d.table >= n ||
         d.count > (n - d.table) / d.offsize)
         return 0;

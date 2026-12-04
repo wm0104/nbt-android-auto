@@ -34,7 +34,7 @@ Files already on the head unit with the same content are not written again (`sam
 everything anyway, add `--force`; another head unit address: `--car <ip>`.
 
 Separately: `python scripts\build_all.py` only builds; `python installer\nbt_aa_installer.py --cli install` installs
-the last payload; `python installer\nbt_aa_installer.py --cli reboot` reboots. Or on the car: Multimedia → CarPlay /
+the last payload; `python installer\nbt_aa_installer.py --cli reboot` reboots. Or on the car: ConnectedDrive → CarPlay /
 Android Auto → **Restart system**.
 
 Undo the last patch before it is pushed: `git reset --hard HEAD~1`. Undo a pushed commit: `git revert <commit>`.

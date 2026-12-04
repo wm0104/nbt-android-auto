@@ -57,6 +57,8 @@ The protocol itself (version exchange, TLS, service discovery, channels) is **NB
   ByeByeResponse) that `aa_video_capture.cpp` uses.
 - [patches/nbt-aad-sdr_builder-pixel-aspect.patch](../patches/) adds the pixel aspect ratio for the wide picture mode.
 - [patches/nbt-aad-sdr_builder-video-fps.patch](../patches/) lets the service ask the phone for 60 fps (`NBT_VID_FPS`).
+- [patches/nbt-aad-sdr_builder-driver-position.patch](../patches/) sends the driver's position (left / right) from
+  `NBT_DRIVER_POSITION` (native_service: the car's driving side).
 - [patches/nbt-aad-aa_session-video-acks.patch](../patches/) acknowledges video frames once the decoder took them (flow control).
 
 `scripts/build_all.py` applies all of this automatically and builds every program (see DEVELOPMENT.md).

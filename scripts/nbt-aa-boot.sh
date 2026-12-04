@@ -14,7 +14,21 @@ echo "=== boot.sh `date`"
 # is written before the link and removed once natp has run 60 s with the shim; still there at a boot (that boot did not
 # get so far: a natp failing with the shim may reset the head unit), this boot goes without the shim and removes it, so
 # the next one tries again. a2i-shim.off: never (a2i-shim.sh off / on).
-if test -e $P/a2i-shim.off; then
+# "Maintain Bluetooth" (iDrive's Advanced page, 2026-12-03; ticked: maintain-bt-on in the package; off by default since
+# 2026-12-03, user): ticked = as before; unticked = the CarPlay-only call mode (docs/CARPLAY.md): the iPhone's calls through the car's
+# own ring and call connections without Bluetooth, and the shim is not linked at all. Decided once per boot, like the
+# link (natp loads its libraries at its start): /fs/ram3/nbt-cp-bt-mode says "on" or "off" for the whole boot (a
+# change on the page applies after a reboot); nbt_knob and nbt_carplay read it.
+if test ! -e /fs/ram3/nbt-cp-bt-mode; then
+  if test -e $P/maintain-bt-on; then echo on > /fs/ram3/nbt-cp-bt-mode; else echo off > /fs/ram3/nbt-cp-bt-mode; fi
+  echo "Maintain Bluetooth: `cat /fs/ram3/nbt-cp-bt-mode` for this boot"
+fi
+# The kill switch of the CarPlay-only call mode, without reinstalling: NBT_CP_TEL=0 in the environment (nbt_knob,
+# nbt_carplay), also set from the package file cp-tel.off; Maintain Bluetooth off then behaves as on, without the shim.
+if test -e $P/cp-tel.off; then export NBT_CP_TEL=0; echo "cp-tel.off: NBT_CP_TEL=0"; fi
+if test "`cat /fs/ram3/nbt-cp-bt-mode`" = off; then
+  echo "a2i-shim: not linked (Maintain Bluetooth off)"
+elif test -e $P/a2i-shim.off; then
   echo "a2i-shim: off (a2i-shim.off)"
 elif pidin -p natp arg 2>/dev/null | grep -q natp; then
   echo "a2i-shim: natp already running, not linked"

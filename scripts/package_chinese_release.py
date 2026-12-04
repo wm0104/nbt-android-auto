@@ -1,0 +1,120 @@
+"""Localize the verified valinet release's independent HMI resources and package its installer.
+
+The published native programs are verified and copied byte for byte. Their own overlays and
+instrument-cluster strings require a QNX source build to use the translations in this checkout.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TAG = 'v2026.12.04.13-fbab094a'
+ASSET = 'NBT-AndroidAuto-Installer-2026.12.04.13-fbab094a-python.zip'
+SHA256 = 'd25171c150a243c0010d5d64fbc0099bc6a525c4e05eaf7d1485c4611f560d69'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--archive', type=Path, help='downloaded upstream Python installer ZIP')
+    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix='nbt-zh-') as folder:
+        temp = Path(folder)
+        archive = args.archive or temp / ASSET
+        if not args.archive:
+            url = 'https://github.com/valinet/nbt-android-auto/releases/download/' + TAG + '/' + ASSET
+            urllib.request.urlretrieve(url, archive)
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
+            raise SystemExit('Upstream release archive SHA-256 mismatch')
+
+        package = temp / 'package'
+        payload = package / 'payload'
+        payload.mkdir(parents=True)
+        with zipfile.ZipFile(archive) as source:
+            manifests = [n for n in source.namelist() if n.endswith('/payload/manifest.json')]
+            if len(manifests) != 1:
+                raise SystemExit('Expected exactly one upstream payload manifest')
+            prefix = manifests[0][:-len('manifest.json')]
+            manifest = json.loads(source.read(manifests[0]))
+            for entry in manifest['files']:
+                relative = Path(entry['source'])
+                if relative.is_absolute() or '..' in relative.parts or ':' in str(relative):
+                    raise SystemExit('Unsafe upstream payload path')
+                data = source.read(prefix + entry['source'])
+                if len(data) != entry['size'] or hashlib.sha256(data).hexdigest() != entry['sha256']:
+                    raise SystemExit('Upstream payload checksum mismatch: ' + entry['source'])
+                target = payload / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+
+        resources = temp / 'resources'
+        subprocess.run([sys.executable, str(ROOT / 'src/idrive/make_aa_entry_resources.py'), str(resources)], check=True)
+        original_layout = ET.parse(payload / 'plugin/NbtAndroidAuto.xml').getroot()
+        translated_layout = ET.parse(resources / 'NbtAndroidAuto.xml').getroot()
+        for layout in (original_layout, translated_layout):
+            for node in layout.iter():
+                node.attrib.pop('text', None)
+        if ET.tostring(original_layout) != ET.tostring(translated_layout):
+            raise SystemExit('Chinese layout models/actions differ from the published native plugin')
+        resource_names = ('NbtAndroidAuto.xml', 'NbtAndroidAuto.manifest',
+                          'NbtAndroidAuto_ALL_Texts.zip', 'NbtAndroidAuto_ALL_Images.zip')
+        changed = []
+        for entry in manifest['files']:
+            relative = Path(entry['source'])
+            # The HMI layout, language database, image database and descriptor are independent resources.
+            if relative.parent == Path('plugin') and relative.name in resource_names:
+                data = (resources / relative.name).read_bytes()
+                target = payload / relative
+                if target.read_bytes() != data:
+                    target.write_bytes(data)
+                    changed.append(entry['source'])
+                entry['size'] = len(data)
+                entry['sha256'] = hashlib.sha256(data).hexdigest()
+        manifest['version'] = args.version
+        manifest['localization'] = {
+            'language': 'zh-CN',
+            'upstream_tag': TAG,
+            'upstream_archive_sha256': SHA256,
+            'native_ui': 'upstream',
+            'changed_resources': changed,
+        }
+        (payload / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        for name in ('nbt_aa_installer.py', 'requirements.txt', 'README.md'):
+            shutil.copyfile(ROOT / 'installer' / name, package / name)
+        with (package / 'README.md').open('a', encoding='utf-8') as readme:
+            readme.write('\n## 此安装包的汉化范围\n\n'
+                         '基础版本为 valinet 的 ' + TAG + '。安装器和车机插件菜单、设置、连接状态已汉化。\n'
+                         '行程和音量浮窗、仪表电话列表沿用上游程序的显示语言。这些程序的中文源码已补齐，'
+                         '完整汉化需要使用 QNX 工具链重新编译。\n')
+        for name in ('LICENSE', 'LICENSE-GPL-3.0.txt', 'LICENSE-Noto.txt', 'NOTICE.md'):
+            license_path = payload / 'licenses' / name
+            license_path.parent.mkdir(exist_ok=True)
+            shutil.copyfile(ROOT / name, license_path)
+
+        # Replace the ignored local payload only after the upstream checks and resource generation succeed.
+        installed_payload = ROOT / 'installer/payload'
+        if installed_payload.resolve() != ROOT.resolve() / 'installer/payload':
+            raise SystemExit('Installer payload resolves outside its build directory')
+        if installed_payload.exists():
+            shutil.rmtree(installed_payload)
+        shutil.copytree(payload, installed_payload)
+        release = ROOT / 'release'
+        release.mkdir(exist_ok=True)
+        destination = release / ('NBT-AndroidAuto-Installer-' + args.version + '-python.zip')
+        with zipfile.ZipFile(destination, 'w', zipfile.ZIP_DEFLATED) as output:
+            for path in sorted(package.rglob('*')):
+                if path.is_file():
+                    output.write(path, 'NBT-AndroidAuto-Installer/' + path.relative_to(package).as_posix())
+        print('Verified upstream native programs and packaged Chinese HMI resources:', destination.name)
+
+
+if __name__ == '__main__':
+    main()

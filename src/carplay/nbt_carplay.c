@@ -30,7 +30,8 @@
  *                  screen stream set up, video = 60 frames written
  * Environment (native_service): NBT_AA_MEDIA_OUT (default input_stereo_1), NBT_AA_PROMPT_OUT (prompts while another
  * source plays, e.g. input_stereo_3), NBT_AUX_SOURCE (our main source, default f6), NBT_KNOB_INVERT=1,
- * NBT_AA_BG_FOCUS=1 (no frames to nbt_decoder while the page is not on screen, cp_screen.c).
+ * NBT_AA_BG_FOCUS=1 (no frames to nbt_decoder while the page is not on screen, cp_screen.c), NBT_DRIVE_SIDE=right
+ * (right-hand drive: the dock on the right, /info rightHandDrive; native_service decides it).
  * Exit status: 0 after a session, 1 when it could not start, 2 wrong arguments.
  */
 #include <errno.h>
@@ -44,6 +45,7 @@
 #include "psa/crypto.h"
 #include "cp.h"
 #include "cp_lockdown.h"
+#include "cp_tel.h"
 #include "cp_usb.h"
 
 struct cp_options g_opt;
@@ -389,6 +391,10 @@ int main(int argc, char** argv)
     g_opt.prompt_out = getenv("NBT_AA_PROMPT_OUT");
     g_opt.aux_source = getenv("NBT_AUX_SOURCE") ? (unsigned)strtoul(getenv("NBT_AUX_SOURCE"), 0, 16) : 0xf6;
     g_opt.knob_invert = getenv("NBT_KNOB_INVERT") && !strcmp(getenv("NBT_KNOB_INVERT"), "1");
+    g_opt.right_hand_drive = getenv("NBT_DRIVE_SIDE") && !strcmp(getenv("NBT_DRIVE_SIDE"), "right");
+    /* "Prefer rounded corners" (iDrive's Advanced page, 2026-12-03): read once per run, so it applies at the next
+     * connection (cp_airplay.c, info_plist) */
+    g_opt.rounded = access("/var/opt/hmi/data/rw/NbtAndroidAutoRT/carplay.rounded", F_OK) == 0;
     for (i = 1; i < argc; ++i) {
         const char* a = argv[i];
         const char* v = i + 1 < argc ? argv[i + 1] : 0;
@@ -447,6 +453,7 @@ int main(int argc, char** argv)
     say("nbt_carplay: %dx%d at %d fps, state in %s%s%s%s", g_opt.width, g_opt.height, g_opt.fps, g_opt.state_dir,
         g_opt.wireless ? ", wireless" : "", g_opt.stop_after ? ", stop after " : "",
         g_opt.stop_after ? steps[g_opt.stop_after] : "");
+    tel_init();   /* "Maintain Bluetooth" unticked: the CarPlay-only call mode (cp_tel.c); after the options (--wireless) */
     if (cp_random_init() || psa_crypto_init() != PSA_SUCCESS) {
         say("nbt_carplay: no random numbers");
         return 1;
@@ -471,6 +478,8 @@ int main(int argc, char** argv)
         return 1;
     if (g_opt.audio)
         audio_start();
+    if (g_opt.audio)
+        tel_start();   /* the CarPlay-only call mode's call runtime (cp_tel.c) */
     input_start();
     snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", g_usb.mac[0], g_usb.mac[1], g_usb.mac[2],
              g_usb.mac[3], g_usb.mac[4], g_usb.mac[5]);
@@ -493,6 +502,7 @@ int main(int argc, char** argv)
     }
     g_stop = 1;
     carkit_close();
+    tel_stop();
     audio_stop();
     usb_close(&g_usb);
     say("nbt_carplay: over");

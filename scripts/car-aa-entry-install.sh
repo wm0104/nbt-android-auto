@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the "Android Auto" Multimedia entry (plugin NbtAndroidAuto) next to the vehicle-confirmed NbtLiveImage plugin.
+# Install the "CarPlay / Android Auto" entry under ConnectedDrive (plugin NbtAndroidAuto) next to the vehicle-confirmed NbtLiveImage plugin.
 # Preconditions: the five files of build/aa-entry-20261106/NbtAndroidAuto/ uploaded to /fs/ram3/nbt-aa-entry/ with
 #   python tools\nbt_request.py "cat > /fs/ram3/nbt-aa-entry/<name>" --input-file <local file>
 # Send with: python tools\nbt_request.py "tr -d '\015' | sh -s" --input-file scripts\car-aa-entry-install.sh --timeout 60
@@ -25,4 +25,4 @@ for f in $FILES NbtAndroidAuto.manifest; do
   if cmp -s $S/$f $D/$f; then echo "ok $f"; else echo "FINAL MISMATCH $f"; fi
 done
 ls -l $D
-echo '=== installed; active after the next normal iDrive restart (Multimedia -> CarPlay / Android Auto)'
+echo '=== installed; active after the next normal iDrive restart (ConnectedDrive -> CarPlay / Android Auto)'

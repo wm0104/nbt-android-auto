@@ -1,16 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- "CarPlay / Android Auto" under Multimedia (menu: user 2026-11-27, see aa_entry_plugin.cpp). Every id in this file
+<!-- "CarPlay / Android Auto" under ConnectedDrive: applicationType "OnlineServices" (application 7 in HmiMain3D's
+     hmigen_generationrules.pbg, the menu of BMW's online apps; user 2026-12-04). Under Multimedia (application 1) until
+     then: there, after the parking screen, iDrive returned to the screen of the current audio source, which ours does
+     not have, and stayed on the parking screen (docs/PARKING-RETURN.md). Every id in this file
      is unique across actions, models, components, states and events (car 2026-11-12: a model with an action's id broke
      that action). Checkboxes are raActions with an raBoolModel, as in the NBT-AAD reference's NbtAad.xml; the plugin
-     handles the action and sets the model. The picture: hold state 13 (nothing selectable), reached with the "Use ..."
-     button (target model 5: 13 while a session runs, else the status page 14) or the plugin's focus events. -->
+     handles the action and sets the model. The main page: hold state 13 (iDrive's TerminalUI page type, nothing
+     selectable), opened by the entry, start at boot and the plugin's focus events (user 2026-12-04: the menu page 10 and
+     the status page 14 are gone; Connect automatically and Listen to ... are on page 40, reached with OPTION). -->
 <pluginApps>
-  <pluginApp applicationType="Multimedia" applicationWeight="200" text="CarPlay / Android Auto">
+  <pluginApp applicationType="OnlineServices" applicationWeight="200" text="CarPlay / Android Auto">
     <entryButton id="1" action="2" model="3"/>
     <actions>
-      <hmiAction id="2" target="10"/>
-      <!-- "Use CarPlay / Android Auto": 13 while a session runs, else 14 (raIntModel 5, set by the plugin) -->
-      <hmiAction id="701" target="14" targetModel="5"/>
+      <hmiAction id="2" target="13"/>
       <raAction id="702"/>
       <raAction id="703"/>
       <hmiAction id="704" target="40"/>
@@ -27,16 +29,39 @@
       <raAction id="725"/>
       <!-- "Restore audio source" (Advanced, 2026-11-29): on by default, flag restore-source-off when unticked, used by nbt_knob -->
       <raAction id="733"/>
+      <!-- "Alternative overlay position" (Advanced, 2026-12-03): off by default, flag decoder.altoverlay, used by
+           nbt_decoder (its trip box next to the phone's navigation bar, lower; the other overlays stay) -->
+      <raAction id="735"/>
+      <!-- "Prefer rounded corners" (Advanced, 2026-12-03): off by default (square corners), flag carplay.rounded, read
+           by nbt_carplay at each connection (CarPlay only: Android Auto has no such request here) -->
+      <raAction id="736"/>
+      <!-- "Maintain Bluetooth" (Advanced, 2026-12-03): off by default (user 2026-12-03), flag maintain-bt-on when ticked,
+           read by boot.sh at the next boot (unticked: the CarPlay-only call mode, no natp shim) -->
+      <raAction id="737"/>
+      <!-- "TEL to CarPlay when BT off" (Advanced, 2026-12-03): off by default, flag tel-to-carplay, read by nbt_knob at
+           each TEL press (Maintain Bluetooth off: the controller's TEL key opens CarPlay's Phone app) -->
+      <raAction id="738"/>
+      <!-- "Favourites before Recent calls" (Advanced, 2026-12-03; "CALL to CarPlay when BT off" before): off by default,
+           flag favourites-first, read by nbt_knob at each press (Maintain Bluetooth off: the steering wheel's PHONE key
+           shows the iPhone's favourites first in the cluster, else its recent calls) -->
+      <raAction id="739"/>
+      <!-- "NAV to CarPlay / Android Auto" (Advanced, 2026-12-03): off by default, flag nav-to-phone, read by nbt_knob at
+           each NAV press (the picture to the front, the phone's navigation opened); its text by the phone (model 760) -->
+      <raAction id="740"/>
+      <!-- "BMW to favourite 8" (Advanced, 2026-12-03): off by default, flag bmw-to-fav8, read by nbt_knob at each press
+           of the car's icon in CarPlay / Android Auto (favourite button 8 instead of MENU) -->
+      <raAction id="741"/>
       <!-- the TerminalUI hold state's action (controller events it takes) -->
       <raAction id="726"/>
-      <!-- start at boot (2026-11-28): opens page 10 as if the driver had chosen the entry, through actionEvent 785. With the
+      <!-- start at boot (2026-11-28): opens the main page 13 (page 10 until 2026-12-04) as if the driver had chosen the
+           entry, through actionEvent 785. With the
            TerminalUI hold state in this app iDrive takes our focus events only once the app was opened; HmiMain3D's
            CActionEvent::perform refuses a plain hmiAction ("dynamic HmiActions are no longer allowed") but performs a
            combinedAction. The raAction only tells the plugin that it ran. -->
       <combinedAction id="727">
         <actions>
           <raAction id="728"/>
-          <hmiAction id="729" target="10"/>
+          <hmiAction id="729" target="13"/>
         </actions>
       </combinedAction>
       <raAction id="731"/>
@@ -49,9 +74,6 @@
     </actions>
     <models>
       <textIdModel id="3" textId="1" preinst="false"/>
-      <textIdModel id="4" textId="2" preinst="false"/>
-      <raIntModel id="5" value="14"/>
-      <textIdModel id="750" textId="47" preinst="false"/>
       <textIdModel id="751" textId="50" preinst="false"/>
       <textIdModel id="752" textId="51" preinst="false"/>
       <textIdModel id="753" textId="52" preinst="false"/>
@@ -60,6 +82,14 @@
       <textIdModel id="756" textId="55" preinst="false"/>
       <!-- "Listen to audio" / "Listen to CarPlay" / "Listen to Android Auto": by the phone's kind (plugin) -->
       <textIdModel id="757" textId="59" preinst="false"/>
+      <textIdModel id="760" textId="64" preinst="false"/>
+      <!-- the full-screen page's status line: the status texts with leading spaces (ids 70.., make_aa_entry_resources.py
+           HOLD_STATUS; user 2026-12-04: iDrive covers the line's start there) -->
+      <textIdModel id="761" textId="70" preinst="false"/>
+      <!-- under it, on two lines (user 2026-12-04): "Press OPTION for" (762), then "CarPlay Settings." / Android Auto / both
+           by the phone (763, plugin; texts 68 / 69 / 79), with the same leading spaces -->
+      <textIdModel id="762" textId="67" preinst="false"/>
+      <textIdModel id="763" textId="79" preinst="false"/>
       <!-- the page titles: "CarPlay / Android Auto" / "CarPlay" / "Android Auto" by the phone (plugin). Not the entry
            button's model 3, which stays as it is: start at boot broke with model 3 changed at run time (car 2026-11-28) -->
       <textIdModel id="759" textId="1" preinst="false"/>
@@ -70,6 +100,13 @@
       <textIdModel id="85" textId="24" preinst="false"/>
       <raBoolModel id="789"/>
       <raBoolModel id="786"/>
+      <raBoolModel id="787"/>
+      <raBoolModel id="788"/>
+      <raBoolModel id="780"/>
+      <raBoolModel id="781"/>
+      <raBoolModel id="782"/>
+      <raBoolModel id="783"/>
+      <raBoolModel id="784"/>
       <raBoolModel id="790"/>
       <raBoolModel id="791"/>
       <raBoolModel id="792"/>
@@ -589,25 +626,29 @@
       <focusEvent id="699" target="13"/>
     </events>
     <hmiStates>
-      <hmiState id="10" textModel="759" text="CarPlay / Android Auto">
+      <!-- the main page, first (user 2026-12-04: the entry's and start at boot's page; iDrive's return after the parking
+           screen opened the entry's page). Hold state 13 (2026-11-28: iDrive's TerminalUI page type, as the stock
+           TerminalUIApp's state 3; the plugin sets its TERMINALUI_FULLSCREEN property 13 while a session runs): nothing
+           selectable, so controller turns / pushes / tilts do nothing in iDrive (nbt_knob's guards keep iDrive's focus
+           here). focusEvent 52 / 54 and the pool lead here. -->
+      <!-- only the attributes the stock state has (action, id): an unknown one might make iDrive reject the file -->
+      <!-- textModel 759: the title of iDrive's option panel (CarPlay / Android Auto; without it the panel said "CD/DVD") -->
+      <terminalUI action="726" id="13" textModel="759">
         <components>
-          <button id="801" action="701" model="750" text="进入 CarPlay 或 Android Auto"/>
-          <checkbox id="802" action="702" model="790" text="自动连接"/>
-          <checkbox id="803" action="703" model="791" textModel="757" text="播放手机声音"/>
-          <button id="804" action="704" model="751" text="设置"/>
+          <label id="41" model="761" text="                              请通过 USB 连接手机"/>
+          <label id="848" model="762" text="                              按 OPTION 键打开"/>
+          <label id="849" model="763" text="                              CarPlay / Android Auto 设置"/>
         </components>
-      </hmiState>
-      <!-- "Use ..." without a session: the status line; the plugin asks native_service for the phone and moves on to 13
-           when the session runs -->
-      <hmiState id="14" parentId="10" textModel="759" text="CarPlay / Android Auto">
-        <components>
-          <label id="811" model="4" text="请通过 USB 连接手机"><properties><property id="2" value="false"/></properties></label>
-        </components>
-      </hmiState>
+        <!-- OPTION in Android Auto / CarPlay (user 2026-11-28): iDrive's option panel of this state (as hmiStates'
+             optionComponents in BMW's RHMI layouts), only Settings: page 40, BACK there goes back to this page -->
+        <optionComponents>
+          <button id="829" action="704" model="758" text="设置"/>
+        </optionComponents>
+      </terminalUI>
       <!-- * = applies after a reboot -->
-      <hmiState id="40" parentId="10" textModel="751" text="设置">
+      <hmiState id="40" parentId="13" textModel="751" text="设置">
         <components>
-          <!-- the first two as on page 10, for OPTION in Android Auto / CarPlay (same actions and models) -->
+          <!-- Connect automatically and Listen to ... (on the menu page 10 until 2026-12-04) -->
           <checkbox id="827" action="702" model="790" text="自动连接"/>
           <checkbox id="828" action="703" model="791" textModel="757" text="播放手机声音"/>
           <checkbox id="822" action="712" model="793" text="长按返回键显示投屏"/>
@@ -624,6 +665,20 @@
           <checkbox id="833" action="723" model="798" text="显示帧率"/>
           <checkbox id="834" action="724" model="799" text="显示音量变化"/>
           <checkbox id="824" action="714" model="795" text="使用大号信息浮窗"/>
+          <!-- nbt_decoder's trip box next to the phone's navigation bar, lower (the other overlays stay) -->
+          <checkbox id="837" action="735" model="787" text="切换信息浮窗位置"/>
+          <!-- CarPlay's rounded corners; unticked square ones, from the next connection on -->
+          <checkbox id="838" action="736" model="788" text="优先使用圆角画面"/>
+          <!-- unticked (the default): CarPlay calls through the car's own ring / call connections without Bluetooth (after a reboot) -->
+          <checkbox id="839" action="737" model="780" text="保持原车蓝牙连接 *"/>
+          <!-- Maintain Bluetooth unticked: the controller's TEL key opens CarPlay's Phone app instead of iDrive's Telephone menu -->
+          <checkbox id="840" action="738" model="781" text="关闭蓝牙时 TEL 键打开 CarPlay 电话"/>
+          <!-- Maintain Bluetooth unticked: the steering wheel's PHONE key shows the iPhone's favourites first in the cluster -->
+          <checkbox id="845" action="739" model="782" text="优先显示电话收藏列表"/>
+          <!-- the controller's NAV: the picture to the front, the phone's navigation app opened -->
+          <checkbox id="846" action="740" model="783" textModel="760" text="NAV 键打开手机导航"/>
+          <!-- the car's icon in CarPlay / Android Auto: favourite button 8 instead of MENU -->
+          <checkbox id="847" action="741" model="784" text="投屏内 BMW 图标触发收藏键 8"/>
           <!-- when a session ends, the audio source it started on comes back (nbt_knob) -->
           <checkbox id="836" action="733" model="786" text="断开后恢复原音源"/>
           <!-- the picture stays hidden (nbt_decoder), to watch what iDrive does on our pages -->
@@ -653,21 +708,6 @@
           <label id="89" model="85" text="正在重启…"/>
         </components>
       </hmiState>
-      <!-- hold state 13 (2026-11-28: iDrive's TerminalUI page type, as the stock TerminalUIApp's state 3; the plugin
-           sets its TERMINALUI_FULLSCREEN property 13): nothing selectable, so controller turns / pushes / tilts do
-           nothing in iDrive (nbt_knob's guards keep iDrive's focus here). focusEvent 52 / 54 and the pool lead here. -->
-      <!-- only the attributes the stock state has (action, id): an unknown one might make iDrive reject the file -->
-      <!-- textModel 759: the title of iDrive's option panel (CarPlay / Android Auto; without it the panel said "CD/DVD") -->
-      <terminalUI action="726" id="13" textModel="759">
-        <components>
-          <label id="41" model="4" text="请通过 USB 连接手机"/>
-        </components>
-        <!-- OPTION in Android Auto / CarPlay (user 2026-11-28): iDrive's option panel of this state (as hmiStates'
-             optionComponents in BMW's RHMI layouts), only Settings: page 40, BACK there goes back to the picture -->
-        <optionComponents>
-          <button id="829" action="704" model="758" text="设置"/>
-        </optionComponents>
-      </terminalUI>
     </hmiStates>
   </pluginApp>
 </pluginApps>

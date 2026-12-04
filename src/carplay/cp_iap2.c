@@ -8,6 +8,9 @@
  * our MAC, our Ed25519 key, the source version) for each CarPlayAvailability (4300). The iPhone then connects to the
  * AirPlay receiver (cp_airplay.c). NowPlayingUpdate (5001) gives the playback state for nbt_knob
  * (/fs/ram3/nbt-aa-media: 2 playing, 3 paused).
+ * The instrument cluster's lists (nbt_knob, 2026-12-03): the call's number and name, the signal strength, the
+ * iPhone's recent calls and favourites, the track playing go to RAM files (see "for the cluster" below), and nbt_knob's
+ * commands (/fs/ram3/nbt-cp-cmd: dial a number, reject / end the call) to the iPhone.
  * Link layer: marker FF 55 02 00 EE 10 and a SYN from us; packets FF 5A, length, control (80 SYN, 40 ACK, 10 RST),
  * sequence, acknowledgement, session, header checksum, payload, payload checksum. Session 10 carries the control
  * messages: 40 40, length, id, parameters (length, id, data; groups nest).
@@ -27,7 +30,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "cp.h"
+#include "cp_tel.h"
 
 enum { CONTROL = 10, QUEUE = 64 };
 
@@ -51,7 +57,18 @@ struct link {
     unsigned char* queue[QUEUE];   /* Bluetooth: whole packets waiting for the iPhone's window */
     unsigned queue_n[QUEUE], queued;
     int identified, authenticated, failed, started, carplay_sent, wifi_sent, wifi_after;
+    int basic;   /* the identification without the cluster's messages (PHONE_MSGS), after the iPhone rejected them */
+    long long lists_at;   /* StartListUpdates once more then (0: done) */
+    int lists_seen;       /* a ListUpdate came */
 };
+
+/* The cluster's messages (2026-12-03): StartListUpdates / ListUpdate (the iPhone's recent calls and favourites),
+ * InitiateCall, EndCall and StopListUpdates. In Apple's iAP2 message catalogue (also listed by ChairPlay, GPL-3.0,
+ * which does not use them). InitiateCall car-tested here (2026-12-03, redial); the lists' parameters see start_lists.
+ * Should the iPhone reject the identification with them, it is sent again without them (l->basic) and CarPlay starts
+ * as before. */
+static const unsigned short PHONE_SENT[] = {0x4170, 0x4172, 0x415a, 0x415c};
+#define PHONE_TAKEN 0x4171
 
 static pthread_mutex_t g_chip = PTHREAD_MUTEX_INITIALIZER;   /* one chip, several links */
 
@@ -230,11 +247,23 @@ static int send_identification(struct link* l)
     at = prm_str(b, at, 3, "nbt-android-auto");
     at = prm_str(b, at, 4, "1.0");
     at = prm_str(b, at, 5, "1.0");
-    if (wl)
-        at = prm_u16s(b, at, 6, sent_wireless, sizeof(sent_wireless) / sizeof(sent_wireless[0]));
-    else
-        at = prm_u16s(b, at, 6, sent, sizeof(sent) / sizeof(sent[0]));
-    at = prm_u16s(b, at, 7, taken, sizeof(taken) / sizeof(taken[0]) - (wl ? 0 : 3));
+    {
+        unsigned short s[40], t[40];
+        unsigned sn = 0, tn = 0, i;
+        const unsigned short* base = wl ? sent_wireless : sent;
+        const unsigned bn = wl ? sizeof(sent_wireless) / sizeof(sent_wireless[0]) : sizeof(sent) / sizeof(sent[0]);
+        for (i = 0; i < bn; ++i)
+            s[sn++] = base[i];
+        for (i = 0; i < sizeof(taken) / sizeof(taken[0]) - (wl ? 0 : 3); ++i)
+            t[tn++] = taken[i];
+        if (!l->basic) {
+            for (i = 0; i < sizeof(PHONE_SENT) / sizeof(PHONE_SENT[0]); ++i)
+                s[sn++] = PHONE_SENT[i];
+            t[tn++] = PHONE_TAKEN;
+        }
+        at = prm_u16s(b, at, 6, s, sn);
+        at = prm_u16s(b, at, 7, t, tn);
+    }
     at = prm_u8(b, at, 8, wl ? 0 : 2);
     at = prm_u16(b, at, 9, 20);
     gn = prm_u8(g, 0, 0, 1);
@@ -292,6 +321,29 @@ static const unsigned char MEDIA_REMOTE[] = {0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
                                              0x95, 0x04, 0x09, 0xb0, 0x09, 0xb1, 0x09, 0xb5, 0x09, 0xb6, 0x81, 0x02,
                                              0x75, 0x04, 0x95, 0x01, 0x81, 0x03, 0xc0};
 
+/* StartListUpdates (4170), with the parameter numbers two Audi CarPlay projects use and got the iPhone's lists with,
+ * Bluetooth off (luka-dev's mib2q-carplay-rgi tel_hook.c and ProManiFest2122's mhi2-k3346-carplay-vc k3346_tel.c, both
+ * GPL-3.0; the numbers only, this code is ours): 1 the recent calls' properties (0..9: index, number, name, label,
+ * address book id, service, type, time, duration, occurrences), 3 at most 25 (iOS gives 12 in CarPlay), 4 combine
+ * (1), 6 the favourites' properties (0..5), 8 at most 0 (iOS's own limit). Car 2026-12-03: the numbering remembered
+ * from Apple's specification before (properties 0 / 3) got no answer at all. Once more 10 s after the start (iap2_run)
+ * unless a ListUpdate came. */
+static void start_lists(struct link* l)
+{
+    unsigned char b[160], g[64];
+    unsigned at, gn, i;
+    for (gn = 0, i = 0; i <= 9; ++i)
+        gn = prm(g, gn, i, 0, 0);
+    at = prm(b, 0, 1, g, gn);
+    at = prm_u16(b, at, 3, 25);
+    at = prm_u8(b, at, 4, 1);
+    for (gn = 0, i = 0; i <= 5; ++i)
+        gn = prm(g, gn, i, 0, 0);
+    at = prm(b, at, 6, g, gn);
+    at = prm_u16(b, at, 8, 0);
+    csm_send(l, 0x4170, b, at);
+}
+
 /* after authentication: power (wired), subscriptions, the HID media remote (as xcertplay's control clients) */
 static void start_control(struct link* l)
 {
@@ -332,6 +384,10 @@ static void start_control(struct link* l)
     at = prm(b, at, 4, 0, 0);
     at = prm(b, at, 11, 0, 0);
     csm_send(l, 0x4154, b, at);
+    if (!l->basic) {
+        start_lists(l);
+        l->lists_at = ms_now() + 10000;
+    }
     at = prm_u16(b, 0, 0, 0);
     at = prm_u16(b, at, 1, 2);
     at = prm_u16(b, at, 2, 1);
@@ -382,19 +438,67 @@ static void carplay_start(struct link* l)
 
 /* NowPlayingUpdate: the media item (0: title 1, ...) and the playback (1: status 0, elapsed ms 1, queue index 2).
  * A new track (another title or queue index, or an elapsed time near 0) ends the quiet after next / previous */
+/* ---- for the cluster (nbt_knob's lists, 2026-12-03) ----
+ * RAM files, each written whole (name.tmp + rename), one line each:
+ *   /fs/ram3/nbt-cp-nowplaying   title, artist, "queue index (0-based) queue count"
+ *   /fs/ram3/nbt-cp-call         "status direction" (as CallStateUpdate), number, name
+ *   /fs/ram3/nbt-cp-signal       the signal strength (CommunicationsUpdate, 0..5)
+ *   /fs/ram3/nbt-cp-recents      one line per call: type (i incoming, o outgoing, m missed, ? not known) TAB number
+ *                                TAB name; /fs/ram3/nbt-cp-favourites: "f" TAB number TAB name
+ * Texts: tabs and line breaks become spaces. */
+static void text_of(char* out, unsigned size, const unsigned char* v, unsigned n)
+{
+    unsigned i, k = 0;
+    for (i = 0; v && i < n && v[i] && k + 1 < size; ++i)
+        out[k++] = v[i] == '\t' || v[i] == '\n' || v[i] == '\r' ? ' ' : (char)v[i];
+    out[k] = 0;
+}
+
+static void cluster_write(const char* path, const char* text)
+{
+    file_write(path, text, (unsigned)strlen(text));
+    chmod(path, 0644);
+}
+
+static struct {
+    char title[128], artist[128];
+    unsigned index, count;
+    char written[300];
+} g_np = {"", "", ~0u, 0, ""};
+
+static void now_playing_file(void)
+{
+    char b[300];
+    snprintf(b, sizeof(b), "%s\n%s\n%d %u\n", g_np.title, g_np.artist, g_np.index == ~0u ? -1 : (int)g_np.index,
+             g_np.count);
+    if (!strcmp(b, g_np.written))
+        return;
+    strcpy(g_np.written, b);
+    cluster_write("/fs/ram3/nbt-cp-nowplaying", b);
+}
+
 static void now_playing(struct link* l, const unsigned char* p, unsigned n)
 {
     static char title[128];
     static unsigned index = ~0u;
-    unsigned len, l2;
+    unsigned len, l2, ln;
     const unsigned char* g = prm_find(p, n, 1, &len);
-    const unsigned char* item = prm_find(p, n, 0, &l2);
+    const unsigned char* item = prm_find(p, n, 0, &ln);
     const unsigned char *st, *v;
     int track = 0;
-    if (item && (v = prm_find(item, l2, 1, &l2)) != 0 && l2 && strncmp(title, (const char*)v, sizeof(title) - 1)) {
+    if (item && (v = prm_find(item, ln, 1, &l2)) != 0 && l2 && strncmp(title, (const char*)v, sizeof(title) - 1)) {
         snprintf(title, sizeof(title), "%.*s", (int)l2, (const char*)v);
         track = 1;
     }
+    if (item && (v = prm_find(item, ln, 1, &l2)) != 0)
+        text_of(g_np.title, sizeof(g_np.title), v, l2);
+    if (item && (v = prm_find(item, ln, 12, &l2)) != 0)
+        text_of(g_np.artist, sizeof(g_np.artist), v, l2);
+    if (g && (v = prm_find(g, len, 3, &l2)) != 0 && l2 == 4)
+        g_np.count = get32(v);
+    if (g && (v = prm_find(g, len, 2, &l2)) != 0 && l2 == 4)
+        g_np.index = get32(v);
+    now_playing_file();
     if (g && (v = prm_find(g, len, 2, &l2)) != 0 && l2 == 4 && get32(v) != index) {
         index = get32(v);
         track = 1;
@@ -412,23 +516,64 @@ static void now_playing(struct link* l, const unsigned char* p, unsigned n)
 
 /* CallStateUpdate (4155): Status 2 = 0 disconnected, 1 sending, 2 ringing, 3 connecting, 4 active, 5 held,
  * 6 disconnecting; Direction 3 = 1 incoming, 2 outgoing. The steering wheel's phone button answers or ends over the
- * telephony HID (cp_input.c) */
+ * telephony HID (cp_input.c).
+ * Each parameter's length is checked (2026-12-03): an update with an empty Status read the byte after it, which can
+ * look like 0 = disconnected and ended a ringing call here; Status and Direction also shared one length. An update
+ * whose Status is empty, missing or not one of the seven is ignored: the state stays as it was. An empty Direction is
+ * "not known". The GPL fork of this code ("Modified by OrpheeGT") fixed the same. */
 volatile int g_call_status;
+
+/* the call's number, name and UUID for the cluster and EndCall (cp_cmd) */
+static struct {
+    char number[64], name[96];
+    unsigned char uuid[64];
+    unsigned uuid_n;
+} g_call;
+
+static void call_file(int st, int dir)
+{
+    char b[256];
+    snprintf(b, sizeof(b), "%d %d\n%s\n%s\n", st, dir, g_call.number, g_call.name);
+    cluster_write("/fs/ram3/nbt-cp-call", b);
+}
 
 static void call_state(struct link* l, const unsigned char* p, unsigned n)
 {
     static const char* const names[] = {"disconnected", "sending", "ringing", "connecting", "active", "held",
                                         "disconnecting"};
-    unsigned len;
-    const unsigned char* v = prm_find(p, n, 2, &len);
-    const unsigned char* d = prm_find(p, n, 3, &len);
+    unsigned vn = 0, dn = 0, un = 0;
+    const unsigned char* v = prm_find(p, n, 2, &vn);
+    const unsigned char* d = prm_find(p, n, 3, &dn);
+    const unsigned char* u = prm_find(p, n, 4, &un);   /* CallUUID: one call from another (cp_tel.c) */
+    const int dir = d && dn >= 1 ? d[0] : 0;
     int st;
-    if (!v)
+    if (!v || vn < 1 || v[0] > 6) {
+        say("%s: call update with %s: ignored (the state stays %d)", l->name,
+            !v ? "no status" : vn < 1 ? "an empty status" : "an unknown status", g_call_status);
         return;
+    }
     st = v[0];
+    if (!g_call_status && st) {   /* a new call, also without a UUID */
+        g_call.number[0] = g_call.name[0] = 0;
+        g_call.uuid_n = 0;
+    }
     g_call_status = st;
-    say("%s: call %s%s", l->name, st < 7 ? names[st] : "?",
-        !d ? "" : d[0] == 1 ? " (incoming)" : d[0] == 2 ? " (outgoing)" : "");
+    {   /* number (RemoteID 0) and name (DisplayName 1): a new UUID is a new call */
+        unsigned rn = 0, nn = 0;
+        const unsigned char* r = prm_find(p, n, 0, &rn);
+        const unsigned char* nm = prm_find(p, n, 1, &nn);
+        if (u && un && un <= sizeof(g_call.uuid) && (un != g_call.uuid_n || memcmp(u, g_call.uuid, un))) {
+            memcpy(g_call.uuid, u, un);
+            g_call.uuid_n = un;
+            g_call.number[0] = g_call.name[0] = 0;
+        }
+        if (r && rn && r[0])
+            text_of(g_call.number, sizeof(g_call.number), r, rn);
+        if (nm && nn && nm[0])
+            text_of(g_call.name, sizeof(g_call.name), nm, nn);
+        call_file(st, dir);
+    }
+    say("%s: call %s%s", l->name, names[st], dir == 1 ? " (incoming)" : dir == 2 ? " (outgoing)" : "");
     if (st >= 1 && st <= 5)   /* nbt_knob: the iPhone has a call (over CarPlay or Bluetooth) */
         flag_set("/fs/ram3/nbt-aa-phonecall", 0);
     else
@@ -437,6 +582,171 @@ static void call_state(struct link* l, const unsigned char* p, unsigned n)
         audio_call_state(1);
     else if (st == 0)
         audio_call_state(0);
+    tel_call_state(st, dir, u, u ? un : 0);   /* the CarPlay-only call mode's call plan */
+}
+
+/* CommunicationsUpdate (4158): the signal strength (0, a u8, 0..5 bars) */
+static void communications(struct link* l, const unsigned char* p, unsigned n)
+{
+    static int last = -1;
+    unsigned len;
+    const unsigned char* v = prm_find(p, n, 0, &len);
+    char b[16];
+    if (!v || len < 1 || v[0] == last)
+        return;
+    last = v[0];
+    say("%s: signal strength %u", l->name, v[0]);
+    snprintf(b, sizeof(b), "%u\n", v[0]);
+    cluster_write("/fs/ram3/nbt-cp-signal", b);
+}
+
+/* ListUpdate (4171), numbered as the projects named at start_lists: 0 the recent calls available, 1 one recent call
+ * (group: 0 index u16, 1 number, 2 name, 6 type 1 received / 2 dialled / 3 missed), 2 their count (u16); 5 the
+ * favourites available, 6 one favourite (0 index, 1 number, 2 name), 7 their count. A list may come in several
+ * updates: the count sets its length, each entry goes to its index (as those projects merge it). Each list is
+ * written whole after every update that touched it; the first entry of each list is logged with its parameters. */
+enum { LIST_MAX = 30 };
+struct list_entry {
+    char number[64], name[96];
+    int type;
+};
+static struct phone_list {
+    struct list_entry e[LIST_MAX];
+    unsigned n;
+    int logged;
+} g_rec, g_fav;
+
+static void list_entry(struct link* l, struct phone_list* pl, const unsigned char* e, unsigned en, int fav)
+{
+    unsigned len, a = 0, index = pl->n;
+    const unsigned char* v;
+    struct list_entry x;
+    memset(&x, 0, sizeof(x));
+    x.type = -1;
+    if ((v = prm_find(e, en, 0, &len)) != 0 && len == 2)
+        index = get16(v);
+    if ((v = prm_find(e, en, 1, &len)) != 0)
+        text_of(x.number, sizeof(x.number), v, len);
+    if ((v = prm_find(e, en, 2, &len)) != 0)
+        text_of(x.name, sizeof(x.name), v, len);
+    if (!fav && (v = prm_find(e, en, 6, &len)) != 0 && len >= 1)
+        x.type = v[0];
+    if (!pl->logged++) {
+        char ids[96] = "";
+        unsigned k = 0;
+        while (a + 4 <= en && k + 12 < sizeof(ids)) {
+            const unsigned p = get16(e + a);
+            k += (unsigned)snprintf(ids + k, sizeof(ids) - k, " %u(%u)", get16(e + a + 2), p >= 4 ? p - 4 : 0);
+            if (p < 4)
+                break;
+            a += p;
+        }
+        say("%s: %s, first entry: parameters%s; index %u, type %d", l->name, fav ? "favourites" : "recent calls", ids,
+            index, x.type);
+    }
+    if (index >= LIST_MAX)
+        return;
+    pl->e[index] = x;
+    if (pl->n <= index)
+        pl->n = index + 1;
+}
+
+static void list_file(struct phone_list* pl, int fav, const char* path)
+{
+    static char b[8192];
+    unsigned i, at = 0;
+    b[0] = 0;
+    for (i = 0; i < pl->n && at < sizeof(b) - 1; ++i) {
+        const struct list_entry* x = &pl->e[i];
+        if (!x->number[0] && !x->name[0])
+            continue;
+        at += (unsigned)snprintf(b + at, sizeof(b) - at, "%c\t%s\t%s\n",
+                                 fav ? 'f' : x->type == 1 ? 'i' : x->type == 2 ? 'o' : x->type == 3 ? 'm' : '?',
+                                 x->number, x->name);
+    }
+    if (at >= sizeof(b))
+        b[sizeof(b) - 1] = 0;
+    cluster_write(path, b);
+}
+
+static void lists(struct link* l, const unsigned char* p, unsigned n)
+{
+    unsigned a = 0;
+    int rec = 0, fav = 0;
+    l->lists_seen = 1;
+    while (a + 4 <= n) {
+        const unsigned pl = get16(p + a), id = get16(p + a + 2);
+        const unsigned char* v = p + a + 4;
+        if (pl < 4 || a + pl > n)
+            break;
+        if (id == 1 || id == 6)
+            list_entry(l, id == 1 ? &g_rec : &g_fav, v, pl - 4, id == 6);
+        else if ((id == 2 || id == 7) && pl - 4 == 2) {
+            struct phone_list* t = id == 2 ? &g_rec : &g_fav;
+            t->n = get16(v) < LIST_MAX ? get16(v) : LIST_MAX;
+            say("%s: %s count %u", l->name, id == 2 ? "recent calls" : "favourites", get16(v));
+        } else if ((id == 0 || id == 5) && pl > 4)
+            say("%s: %s %savailable", l->name, id == 0 ? "recent calls" : "favourites", v[0] ? "" : "not ");
+        if (id <= 2)
+            rec = 1;
+        else if (id >= 5 && id <= 7)
+            fav = 1;
+        a += pl;
+    }
+    if (rec) {
+        say("%s: recent calls: %u", l->name, g_rec.n);
+        list_file(&g_rec, 0, "/fs/ram3/nbt-cp-recents");
+    }
+    if (fav) {
+        say("%s: favourites: %u", l->name, g_fav.n);
+        list_file(&g_fav, 1, "/fs/ram3/nbt-cp-favourites");
+    }
+}
+
+/* nbt_knob's commands for the iPhone (/fs/ram3/nbt-cp-cmd, one line; taken by the first link that reads it):
+ *   dial <number>   InitiateCall (415a): 0 type 0 (a destination), 1 the number, 2 service 1 (telephony)
+ *   end             EndCall (415c): 0 the call's UUID, 1 action 0 (end / decline)
+ *   redial          InitiateCall (415a): 0 type 2 (redial)
+ * Checked every loop round (at most 300 ms) on a link that has started, never with the basic identification. */
+static void commands(struct link* l)
+{
+    char tmp[64], line[128] = "";
+    unsigned char b[256];
+    unsigned at;
+    FILE* f;
+    if (!l->started || l->basic || access("/fs/ram3/nbt-cp-cmd", F_OK) != 0)
+        return;
+    snprintf(tmp, sizeof(tmp), "/fs/ram3/nbt-cp-cmd.%s", l->name);
+    if (rename("/fs/ram3/nbt-cp-cmd", tmp) != 0)
+        return;
+    if ((f = fopen(tmp, "r")) != 0) {
+        if (!fgets(line, sizeof(line), f))
+            line[0] = 0;
+        fclose(f);
+    }
+    unlink(tmp);
+    line[strcspn(line, "\r\n")] = 0;
+    if (!strncmp(line, "dial ", 5) && line[5]) {
+        at = prm_u8(b, 0, 0, 0);
+        at = prm_str(b, at, 1, line + 5);
+        at = prm_u8(b, at, 2, 1);
+        say("%s: InitiateCall %s (nbt_knob, the cluster's list)", l->name, line + 5);
+        csm_send(l, 0x415a, b, at);
+    } else if (!strcmp(line, "redial")) {
+        at = prm_u8(b, 0, 0, 2);
+        say("%s: InitiateCall redial (nbt_knob, the cluster's list)", l->name);
+        csm_send(l, 0x415a, b, at);
+    } else if (!strcmp(line, "end")) {
+        if (!g_call.uuid_n) {
+            say("%s: EndCall asked, but no call known", l->name);
+            return;
+        }
+        at = prm(b, 0, 0, g_call.uuid, g_call.uuid_n);
+        at = prm_u8(b, at, 1, 0);
+        say("%s: EndCall (nbt_knob, the cluster's list)", l->name);
+        csm_send(l, 0x415c, b, at);
+    } else
+        say("%s: command \"%s\" not known", l->name, line);
 }
 
 static void on_message(struct link* l, unsigned id, const unsigned char* p, unsigned n)
@@ -463,6 +773,12 @@ static void on_message(struct link* l, unsigned id, const unsigned char* p, unsi
             if (k < 4)
                 break;
             a += k;
+        }
+        if (!l->basic) {   /* once more without the cluster's messages: CarPlay as before, no cluster phone lists */
+            l->basic = 1;
+            say("%s: identification again without the recent calls / call control messages", l->name);
+            send_identification(l);
+            break;
         }
         l->failed = 1;
         break;
@@ -539,6 +855,12 @@ static void on_message(struct link* l, unsigned id, const unsigned char* p, unsi
         break;
     case 0x4155:
         call_state(l, p, n);
+        break;
+    case 0x4158:
+        communications(l, p, n);
+        break;
+    case 0x4171:
+        lists(l, p, n);
         break;
     default:
         break;
@@ -702,6 +1024,14 @@ int iap2_run(const struct iap2_io* io, const struct iap2_carplay* cp, int mode)
             l->inn += (unsigned)n;
             link_in(l);
         }
+        commands(l);
+        if (l->lists_at && now >= l->lists_at) {
+            l->lists_at = 0;
+            if (!l->lists_seen) {
+                say("%s: no ListUpdate yet: StartListUpdates again", l->name);
+                start_lists(l);
+            }
+        }
         if (mode == IAP2_BLUETOOTH && !l->marker_seen && now - l->marker_at >= 1000) {
             l->marker_at = now;
             wire(l, marker, sizeof(marker));
@@ -719,8 +1049,17 @@ int iap2_run(const struct iap2_io* io, const struct iap2_carplay* cp, int mode)
     say("%s: over (identification %s, authentication %s, %d CarPlay start(s))", l->name,
         l->identified ? "accepted" : "not accepted", l->authenticated ? "succeeded" : "not succeeded",
         l->carplay_sent);
-    if (mode != IAP2_BLUETOOTH)
+    if (mode != IAP2_BLUETOOTH) {
         flag_clear("/fs/ram3/nbt-aa-media");
+        flag_clear("/fs/ram3/nbt-cp-nowplaying");
+        flag_clear("/fs/ram3/nbt-cp-signal");
+        flag_clear("/fs/ram3/nbt-cp-call");
+        flag_clear("/fs/ram3/nbt-cp-recents");
+        flag_clear("/fs/ram3/nbt-cp-favourites");
+        memset(&g_rec, 0, sizeof(g_rec));
+        memset(&g_fav, 0, sizeof(g_fav));
+        g_np.written[0] = 0;
+    }
     r = l->authenticated ? 0 : -1;
     while (l->queued)
         free(l->queue[--l->queued]);

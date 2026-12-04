@@ -228,6 +228,11 @@ bool DsiClient::setNotification(uint32_t attr) {
 }
 
 bool DsiClient::sendRequest(uint32_t requestId, const std::vector<uint8_t>& payload) {
+    return sendStream(0x100u, requestId, payload, 0);
+}
+
+bool DsiClient::sendStream(uint32_t requestType, uint32_t requestId, const std::vector<uint8_t>& payload,
+                           uint32_t updateId) {
     if (!cli_ || !attached_) { printf("[DsiClient] sendRequest: not attached\n"); return false; }
     // CDSIOStream may hold 64-bit members: keep the buffer 8-byte aligned (LDRD/STRD fault on ARM).
     uint64_t stream_storage[(0xBC + 64) / 8 + 1];
@@ -238,8 +243,9 @@ bool DsiClient::sendRequest(uint32_t requestId, const std::vector<uint8_t>& payl
     void* chan = cli_ + 0x130;
     void* tcp  = cli_ + 0x138;
     int ipcFd  = *reinterpret_cast<int*>(cli_ + 0x140);
-    if (g_s.streamCtor) g_s.streamCtor(stream, chan, tcp, ipcFd, 0x100u, 7u, requestId, cli_ + 0x110, cli_ + 0x118, 0);
-    else g_s.streamCtorOld(stream, chan, tcp, 0x100u, 7u, requestId, cli_ + 0x110, cli_ + 0x118, 0);
+    if (g_s.streamCtor)
+        g_s.streamCtor(stream, chan, tcp, ipcFd, requestType, 7u, requestId, cli_ + 0x110, cli_ + 0x118, (int)updateId);
+    else g_s.streamCtorOld(stream, chan, tcp, requestType, 7u, requestId, cli_ + 0x110, cli_ + 0x118, (int)updateId);
     if (!payload.empty() && g_s.streamWrite) g_s.streamWrite(stream, &payload[0], (unsigned)payload.size());
     else if (!payload.empty()) {
         // word by word; the payload is built from 4-byte aligned fields, a short tail is padded with zeros
@@ -251,8 +257,12 @@ bool DsiClient::sendRequest(uint32_t requestId, const std::vector<uint8_t>& payl
     }
     int rc = g_s.streamSend(stream, -1);
     g_s.streamDtor(stream);
-    printf("[DsiClient] TX request id=0x%x payload=%u bytes -> send rc=%d\n",
-           requestId, (unsigned)payload.size(), rc);
+    if (requestType == 0x100u && !updateId)
+        printf("[DsiClient] TX request id=0x%x payload=%u bytes -> send rc=%d\n",
+               requestId, (unsigned)payload.size(), rc);
+    else
+        printf("[DsiClient] TX type 0x%x id=0x%x update id %u payload=%u bytes -> send rc=%d\n", requestType,
+               requestId, updateId, (unsigned)payload.size(), rc);
     fflush(stdout);
     return true;
 }

@@ -29,7 +29,7 @@ A fork of [JayJay3071/nbt-android-auto](https://github.com/JayJay3071/nbt-androi
 | **Night mode** | Android Auto: maps go dark with the headlights on |
 | **Trip computer widget** | A small box over the picture with trip and car data; long NAV switches pages or hides it |
 | **Parking assistant** | The phone's screen steps aside for park distance control and comes back when it closes |
-| **iDrive page** | *Multimedia → CarPlay / Android Auto*: status, start at boot, picture and decoder settings, widget size, **Restart service**, **Restart system** |
+| **iDrive page** | *ConnectedDrive → CarPlay / Android Auto*: the picture, or the connection status without a phone; OPTION: start at boot, picture and decoder settings, widget size, **Restart service**, **Restart system** |
 | **Wireless CarPlay** | Through a small Linux board on the USB port (Radxa ZERO 3W) that brings the Bluetooth and Wi-Fi; picture, sound, controller and microphone as over USB ([docs/WIRELESS-BRIDGE.md](docs/WIRELESS-BRIDGE.md)) |
 | **Wireless Android Auto** | With a wired-to-wireless adapter on the USB port (tested: E-Boda AA30) ([docs/WIRELESS.md](docs/WIRELESS.md)) |
 | **Recovers by itself** | Unplug and replug, ignition off and on, service restarts: the session comes back without a reboot |
@@ -38,7 +38,11 @@ A fork of [JayJay3071/nbt-android-auto](https://github.com/JayJay3071/nbt-androi
 
 - Off-the-shelf wired-to-wireless CarPlay adapters do not work: they need a USB role switch the NBT cannot do
   ([docs/WIRELESS.md](docs/WIRELESS.md)). Wireless CarPlay needs the bridge board instead.
-- Phone calls still go over Bluetooth, as before.
+- Phone calls: "Maintain Bluetooth" (Advanced, unticked by default since 2026-12-03) ticked keeps them over Bluetooth as
+  before; unticked tries CarPlay's calls
+  without Bluetooth, through the car's own call audio ([docs/CARPLAY.md](docs/CARPLAY.md); not car-tested yet). Then
+  the steering wheel's PHONE key shows the iPhone's recent calls in the instrument cluster, with the call screens
+  there too ([docs/CLUSTER-LISTS.md](docs/CLUSTER-LISTS.md); not car-tested).
 - After changing the picture mode or the decoder, the picture comes back only after a system restart (the iDrive page
   asks for it).
 
@@ -55,7 +59,7 @@ A fork of [JayJay3071/nbt-android-auto](https://github.com/JayJay3071/nbt-androi
 1. Get the installer from [Releases](../../releases) (Windows .exe, macOS app or the Python version).
 2. Connect the ENET cable, ignition on, enter the IP address and root password, click **Install / Update**.
 3. Restart iDrive.
-4. Plug in the phone and open **Multimedia → CarPlay / Android Auto**.
+4. Plug in the phone and open **ConnectedDrive → CarPlay / Android Auto**.
 
 The installer writes only its own two folders, checks every file it copies, never stores the password and can remove
 everything again ([installer/README.md](installer/README.md)).
@@ -73,10 +77,12 @@ Click **Save diagnostic logs** in the installer and attach the zip to a
 | [docs/WIRELESS.md](docs/WIRELESS.md) | Wireless adapters: what works, what does not and why |
 | [docs/WIRELESS-BRIDGE.md](docs/WIRELESS-BRIDGE.md) | Wireless CarPlay through a Radxa ZERO 3W bridge board |
 | [docs/DECODER.md](docs/DECODER.md) | Picture path, settings files, hardware decoding, trip computer widget |
+| [docs/CLUSTER-LISTS.md](docs/CLUSTER-LISTS.md) | The instrument cluster's lists: CarPlay's calls, the track, the overlay menu |
 | [docs/FORK-CHANGES.md](docs/FORK-CHANGES.md) | Controller, steering wheel, audio sources, microphone and iDrive page in detail |
 | [docs/ANDROID-AUTO.md](docs/ANDROID-AUTO.md) | Development log of the Android Auto USB and TLS bring-up |
 | [src/README.md](src/README.md) | Which program on the head unit comes from which source files |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Setting up the QNX 6.5 toolchain, building, working on the car |
+| [docs/CAR_INPUTS.md](docs/CAR_INPUTS.md) | Values the code still needs from the car (`CAR-INPUT(...)`), and how to collect them |
 | [docs/WORKFLOW.md](docs/WORKFLOW.md) | Everyday build, install and debug commands |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 

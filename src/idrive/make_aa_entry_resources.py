@@ -1,6 +1,6 @@
 """Build the local NbtAndroidAuto plugin package (XML, manifest, text/image zips). Never installs anything.
 Usage: python make_aa_entry_resources.py <output-dir>   (libNbtAndroidAuto.so is built separately in the QNX VM)
-Text ids 2..9 are the status lines (47..56: the menu of 2026-11-27; checkbox texts are in the XML) the plugin switches between (aa_entry_plugin.cpp kTxt*)."""
+Text ids 2..9 are the status lines (50..56: the settings pages; checkbox texts are in the XML) the plugin switches between (aa_entry_plugin.cpp kTxt*)."""
 from pathlib import Path
 import shutil
 import sys
@@ -13,13 +13,13 @@ output.mkdir(parents=True, exist_ok=True)
 for name in ('NbtAndroidAuto.xml', 'NbtAndroidAuto.manifest'):
     ET.parse(source / name)
     shutil.copyfile(source / name, output / name)
-# This Chinese edition also fills the stock fallback locales used by Chinese NBT firmware.
+# keep every line short: the page shows about 25 characters per line (car 2026-11-08)
 CHINESE = {
     1: 'CarPlay / Android Auto',
     2: '请通过 USB 连接手机',
     3: '未连接手机',
     4: '正在启动…',
-    5: ' ',
+    5: '设备已连接',
     6: '请重新连接手机',
     7: '不支持此设备',
     8: '服务未运行',
@@ -61,9 +61,6 @@ CHINESE = {
     44: '浮窗内容：车辆',
     45: '信息浮窗',
     46: '请重启系统使设置生效',
-    47: '进入 CarPlay 或 Android Auto',
-    48: '进入 CarPlay',
-    49: '进入 Android Auto',
     50: '设置',
     51: '高级设置',
     52: '恢复默认设置',
@@ -78,11 +75,32 @@ CHINESE = {
     61: '播放 Android Auto 声音',
     62: 'CarPlay 设置',
     63: 'Android Auto 设置',
+    64: 'NAV 键打开手机导航',
+    65: 'NAV 键打开 CarPlay 导航',
+    66: 'NAV 键打开 Android Auto 导航',
+    67: '按 OPTION 键打开',
+    68: 'CarPlay 设置',
+    69: 'Android Auto 设置',
+    79: 'CarPlay / Android Auto 设置',
 }
+# The status lines once more for the full-screen page (state 13, iDrive's TerminalUI type; user 2026-12-04): there an
+# element of iDrive's covers the line's start, so these copies start with HOLD_PAD spaces. Ids HOLD_FIRST.. in the
+# order of HOLD_STATUS; the plugin maps them the same way (aa_entry_plugin.cpp, kHoldPadFirst).
+HOLD_PAD = 30   # 20 until 2026-12-04 (car: "Device connected" lost its "Devi")
+HOLD_FIRST = 70
+HOLD_STATUS = (2, 3, 4, 5, 6, 7, 8, 9, 46)
+for texts in (CHINESE,):
+    for i, base in enumerate(HOLD_STATUS):
+        texts[HOLD_FIRST + i] = ' ' * HOLD_PAD + texts[base].strip() if texts[base].strip() else texts[base]
+    # the two lines under the status, where the settings are (user 2026-12-04; aa_entry_plugin.cpp kTxtHint*): "Press
+    # OPTION for" (67), then "CarPlay Settings." / Android Auto / both (68 / 69 / 79, by the phone); padded alike
+    for i in (67, 68, 69, 79):
+        texts[i] = ' ' * HOLD_PAD + texts[i]
 languages = ['de', 'en-UK', 'en-US', 'es-US', 'es-ES', 'fr-FR', 'fr-CA', 'it', 'pt', 'ru', 'zh-CN', 'zh-TW']
 with zipfile.ZipFile(output / 'NbtAndroidAuto_ALL_Texts.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
     for language in languages:
-        body = '100000=' + language + '\n' + ''.join('%d=%s\n' % (k, v) for k, v in sorted(CHINESE.items()))
+        texts = CHINESE
+        body = '100000=' + language + '\n' + ''.join('%d=%s\n' % (k, v) for k, v in sorted(texts.items()))
         archive.writestr(language + '.txt', body.encode('utf-8'))
 with zipfile.ZipFile(output / 'NbtAndroidAuto_ALL_Images.zip', 'w'):
     pass

@@ -6,9 +6,10 @@
  * /opt/speech/lib/liba2i_client.so, first in natp's LD_LIBRARY_PATH, before the starter launches natp). Every
  * A2I_Client_* function goes on to the car's library (/opt/sys/lib/liba2i_client.so, loaded from a copy whose SONAME
  * is changed so the run-time linker does not take it for this one). One change: while nbt_carplay has a CarPlay
- * telephony stream (cp_callshm.h, fresh within 300 ms), the buffers natp writes to input_stereo_4 (the call
- * connection's sound) carry that stream instead of natp's own (silent: the iPhone's call audio goes over CarPlay, not
- * Bluetooth); when natp writes nothing there, a feeder thread plays it with natp's handle. Everything else, the car's
+ * telephony stream (cp_callshm.h, fresh within 300 ms), channel 2 of the buffers natp writes to input_stereo_4 (the
+ * downlink to the amplifier, the call connection's sound) carries that stream instead of natp's own (silent: the
+ * iPhone's call audio goes over CarPlay, not Bluetooth); channel 1 (natp's Bluetooth uplink) is left as natp wrote it.
+ * When natp writes nothing there, a feeder thread plays it with natp's handle. Everything else, the car's
  * own calls and voice dialogs, passes untouched. natp's microphone capture (/output_multich_0) is also copied to shared
  * memory for nbt_carplay (cp_callshm.h); during the CarPlay call its sound also goes into the capture's Bluetooth
  * downlink channel (natp's echo canceller), and natp's Bluetooth uplink is copied for nbt_carplay (cp_callshm.h).
@@ -339,12 +340,22 @@ static void inject(struct out* o, void* buf, size_t size, int natp)
            (unsigned)size);
     }
     frames = (unsigned)(size / (2u * o->channels));
-    if (natp && o->channels >= 2 && !mic_raw(now))   /* natp's uplink (channel 1) before it is overwritten */
+    if (natp && o->channels >= 2 && !mic_raw(now))   /* natp's uplink (channel 1), copied before anything is written */
         up_copy(s, frames, o->channels, o->rate, now);
+    /* The call's sound goes into channel 2 only, the downlink to the amplifier (natp.cfg). Channel 1 is the Bluetooth
+     * uplink, to the phone's Bluetooth link: in natp's own buffers it stays as natp wrote it; in the feeder's buffers
+     * (natp writes nothing) it is silence. Until 2026-12-03 both channels carried the call's sound. A target with one
+     * channel (NBT_A2I_SHIM_TARGET) gets it in that channel. */
     for (i = 0; i < frames; ++i) {
         const short v = ring_next(cs, w, &o->rpos, &o->acc, o->rate, &o->underruns, &o->resyncs);
-        for (c = 0; c < o->channels; ++c)
-            s[i * o->channels + c] = v;
+        if (o->channels < 2) {
+            s[i] = v;
+            continue;
+        }
+        if (!natp)
+            for (c = 0; c < o->channels; ++c)
+                s[i * o->channels + c] = 0;
+        s[i * o->channels + 1] = v;
     }
     o->injected += frames;
 }

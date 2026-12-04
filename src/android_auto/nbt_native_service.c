@@ -545,6 +545,83 @@ static int decoder_ready(Child* ndec, char** ndargv, unsigned session)
     return !access("http.ready", F_OK) && alive(ndec);
 }
 
+/* ---- the car's driving side (2026-12-03, not car-tested) --------------------------------------------------------- */
+
+/* CarPlay's dock and Android Auto's rail are on the driver's side. Decided before every session; the first one found
+ * wins:
+ *   NBT_DRIVE_SIDE=left|right in native_service's own environment (by hand), the package file drive-side ("left" /
+ *   "right", a lasting override), DRIVE_SIDE_CAR ("left" / "right", written by whatever reads it from the car), else
+ *   left with a log line.
+ * CAR-INPUT(drive-side-source): where the car keeps its driving side is not known yet (vehicle order, coding, a MOST
+ * or DSI property: docs/CAR_INPUTS.md), so nothing writes DRIVE_SIDE_CAR yet. The result goes to the children:
+ * NBT_DRIVE_SIDE for nbt_carplay (/info rightHandDrive), NBT_DRIVER_POSITION 0 / 1 for the Android Auto core (service
+ * discovery field 6, patches/nbt-aad-sdr_builder-driver-position.patch); and to DRIVE_SIDE_FILE ("left" or "right",
+ * then "from=..."), where nbt_decoder places its overlays clear of the bar. */
+#define DRIVE_SIDE_FILE "/fs/ram3/nbt-aa-drive-side"
+#define DRIVE_SIDE_CAR "/fs/ram3/nbt-aa-drive-side-car"
+#define DRIVE_SIDE_PKG "/var/opt/hmi/data/rw/NbtAndroidAutoRT/drive-side"
+static int g_side_env = -1;   /* NBT_DRIVE_SIDE as native_service was started with it (read once: we set it after) */
+
+/* 0 left, 1 right, -1 neither */
+static int side_word(const char* t)
+{
+    if (!t)
+        return -1;
+    while (*t == ' ' || *t == '\t')
+        ++t;
+    if (!strncmp(t, "left", 4))
+        return 0;
+    if (!strncmp(t, "right", 5))
+        return 1;
+    return -1;
+}
+
+static int side_file(const char* path)
+{
+    char b[32];
+    int side = -1;
+    FILE* f = fopen(path, "r");
+    if (f) {
+        if (fgets(b, sizeof(b), f))
+            side = side_word(b);
+        fclose(f);
+    }
+    return side;
+}
+
+static void drive_side(void)
+{
+    static int last = -1;
+    static const char* last_from = "";
+    int side;
+    const char* from;
+    if (g_side_env >= 0) {
+        side = g_side_env;
+        from = "NBT_DRIVE_SIDE";
+    } else if ((side = side_file(DRIVE_SIDE_PKG)) >= 0)
+        from = "package file drive-side";
+    else if ((side = side_file(DRIVE_SIDE_CAR)) >= 0)
+        from = "the car";
+    else {
+        side = 0;
+        from = "default (not known from the car)";
+    }
+    setenv("NBT_DRIVE_SIDE", side ? "right" : "left", 1);
+    setenv("NBT_DRIVER_POSITION", side ? "1" : "0", 1);
+    if (side != last || strcmp(from, last_from)) {
+        FILE* f = fopen(DRIVE_SIDE_FILE ".tmp", "w");
+        if (f) {
+            fprintf(f, "%s\nfrom=%s\n", side ? "right" : "left", from);
+            fclose(f);
+            chmod(DRIVE_SIDE_FILE ".tmp", 0644);
+            rename(DRIVE_SIDE_FILE ".tmp", DRIVE_SIDE_FILE);
+        }
+        printf("[native] driving side: %s-hand drive (%s)\n", side ? "right" : "left", from);
+        last = side;
+        last_from = from;
+    }
+}
+
 /* ---- main ------------------------------------------------------------------------------------------------------------ */
 
 int main(int argc, char** argv)
@@ -625,6 +702,8 @@ int main(int argc, char** argv)
     setenv("NBT_AA_PAD", "8192", 0);
     setenv("NBT_CAR_YEAR", "2014", 1);
     setenv("NBT_HU_MODEL", "HU_NBT", 1);
+    g_side_env = side_word(getenv("NBT_DRIVE_SIDE"));
+    drive_side();
     /* Android Auto sound in the car (2026-11-18, aa_media_out.hpp): the media channel (9) is offered to the phone, its
      * sound goes into io-amp input input_stereo_1, which plays as main source f6 (car-tested: built without a medium,
      * kept by iDrive, no iDrive player on the steering wheel). nbt_knob treats f6 as the Android Auto audio source (play /
@@ -920,6 +999,8 @@ int main(int argc, char** argv)
             if (type == PHONE_BRIDGE)   /* waits for iPhones over the board, one session per run */
                 args[1] = "--wireless";
             unlink("/fs/ram3/nbt-aa-media");
+            unlink("/fs/ram3/nbt-aa-nowplaying");   /* an Android Auto session's title (nbt_knob's track list) */
+            drive_side();
             setenv("LD_LIBRARY_PATH", SYSTEM_LIBRARY_PATH, 1);
             carplay = spawn(args, 0, cpname);
             setenv("LD_LIBRARY_PATH", CINEMO_LIBRARY_PATH, 1);
@@ -1076,6 +1157,8 @@ int main(int argc, char** argv)
                 char capname[40];
                 snprintf(capname, sizeof(capname), "capture-%u.log", session);
                 unlink("/fs/ram3/nbt-aa-media"); /* the phone's media state, written anew by this session */
+                unlink("/fs/ram3/nbt-aa-nowplaying"); /* its title, likewise (patches/nbt-aad-aa_session-media-title) */
+                drive_side();
                 capture = spawn(args, 0, capname);
             }
             report("running", session);

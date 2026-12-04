@@ -68,6 +68,8 @@ def built_files(built, pem_dir):
     # "Restart system" on the Android Auto page (src/idrive/reboot); the car-specific "gateway" file next to it is written
     # by the installer itself (its Gateway field or the HSFZ search), not part of the payload
     result.append((programs / 'nbt_reset', 'rt/nbt_reset', RT + '/nbt_reset', '700'))
+    # read-only test tool for the parking screen analysis (docs/PARKING-RETURN.md)
+    result.append((programs / 'nbt_hmi_peek', 'rt/nbt_hmi_peek', RT + '/nbt_hmi_peek', '700'))
     return result
 
 
@@ -102,6 +104,12 @@ def main():
     if carplay and carplay.is_file():
         files = list(files) + [(carplay, 'rt/nbt_carplay', RT + '/nbt_carplay', '700')]
         print('including', carplay, '(CarPlay mode, used unless carplay.off is on the car)')
+    # CarPlay's car icon (2026-12-03): local/carplay.oem-icon.png, the driver's own picture (local/ is not committed),
+    # goes to the package when it is there; nbt_carplay takes it before the car's own logo (cp_airplay.c, oem_icon)
+    icon = REPO / 'local' / 'carplay.oem-icon.png'
+    if icon.is_file():
+        files = list(files) + [(icon, 'rt/carplay.oem-icon.png', RT + '/carplay.oem-icon.png', '644')]
+        print('including', icon, "(CarPlay's car icon)")
     shim = args.built.resolve() / 'programs' / 'libnbt_a2i_shim.so' if args.built else None
     if shim and shim.is_file():
         files = list(files) + [(shim, 'rt/libnbt_a2i_shim.so', RT + '/libnbt_a2i_shim.so', '755')]

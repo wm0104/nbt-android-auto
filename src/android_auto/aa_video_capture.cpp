@@ -577,6 +577,15 @@ void focus_request(bool projected, uint32_t reason, void*)
         return;
     printf("AA_FOCUS phone asked for the native screen (reason %u): giving the projection back in 0.5 s\n",
            (unsigned)reason);
+    // the car's action for it (user 2026-12-03, as CarPlay's car icon): nbt_knob, MENU or favourite 8
+    {
+        const int fd = open("/fs/ram3/nbt-aa-oem", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            if (write(fd, "android\n", 8) != 8)
+                printf("AA_FOCUS /fs/ram3/nbt-aa-oem not written\n");
+            close(fd);
+        }
+    }
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     g_refocus_at = (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000 + 500;

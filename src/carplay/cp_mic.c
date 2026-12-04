@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Valentin Radu
  *
  * The iPhone gives its microphone port in the main audio stream's SETUP and takes RTP packets as the audio it sends:
- * 12-byte header (payload type 100), big-endian LPCM sealed with ChaCha20-Poly1305 (key "DataStream-Input-Encryption-
+ * 12-byte header (the payload type mic_start is given: 100, cp_airplay.c), big-endian LPCM sealed with ChaCha20-Poly1305 (key "DataStream-Input-Encryption-
  * Key", AAD = header bytes 4..11, nonce = 4 zero bytes + a 64-bit little-endian counter, which follows the tag).
  * Captured as Android Auto's aa_mic does: A2I endpoint /output_multich_0, 22050 Hz, 4 channels (the plain NBT's
  * microphone bus); channels 0 and 1 averaged, resampled to the iPhone's rate, amplified (NBT_MIC_GAIN, default 4).
@@ -15,6 +15,13 @@
  * in natp its capture is copied to shared memory (cp_callshm.h) and taken from there whenever it comes; ours otherwise.
  * During a CarPlay call natp's own uplink comes first (cp_callshm.h: echo cancelled against the call's sound, noise
  * reduced, as over Bluetooth; NBT_MIC_HF_GAIN, default 1); MIC_RAW_FLAG: not taken (the shim does not copy it).
+ * The CarPlay-only call mode (cp_tel.c, 2026-12-03, not car-tested): while its call plan holds the microphone (from the
+ * ringing / the telephony stream to the end of the call) our own capture is closed and Siri's scenario not asked for
+ * (MIC_HOLD: the router serves a capture bus to its first reader only, and natp's call scenario needs the
+ * microphones); the iPhone gets natp's uplink from the call path's /output_mono_3 instead (echo cancelled, noise
+ * reduced, at the NAD rate; NBT_MIC_HF_GAIN), and 20 ms of silence whenever nothing came for 40 ms (the iPhone must get
+ * a steady stream, or the far end hears nothing). When the plan lets go (MIC_FREE: the call is over, or its path
+ * failed and the call plays in the media mix), our own capture opens again.
  */
 #include <fcntl.h>
 #include <pthread.h>
@@ -27,6 +34,7 @@
 #include "cp_a2i.h"
 #include "cp_callshm.h"
 #include "cp_crypto.h"
+#include "cp_tel.h"
 
 #define MIC_FLAG "/fs/ram3/nbt-aa-mic"
 
@@ -36,7 +44,17 @@ static volatile int g_closing;
 static struct net_addr g_to;
 static unsigned char g_key[32];
 static int g_rate, g_channels, g_frames, g_codec;
+static int g_payload_type;   /* of our RTP packets: what mic_start was given (until 2026-12-03 fixed at 100 here) */
 static int g_call;   /* the main audio stream is a call's (audioType telephony), not Siri's */
+static volatile int g_capturing;   /* our own A2I capture is open (cp_tel.c: the microphone is down when it is not) */
+
+int mic_capture_open(void)
+{
+    return g_capturing;
+}
+#define SIRI_MIC_WANT "/fs/ram3/nbt-cp-siri-mic-want"   /* to nbt_knob: Siri's microphone is open */
+#define SIRI_MIC_OK "/fs/ram3/nbt-cp-siri-mic-ok"       /* from nbt_knob: the scenario runs */
+#define SIRI_MIC_ENDPOINT "/output_mono_MIC_Prepro"      /* natp's noise-reduced microphone, 44.1 kHz mono */
 
 /* the packet maker: samples in (any rate, channels 0 and 1 averaged), RTP packets out */
 struct mic {
@@ -84,7 +102,7 @@ static void mic_samples(struct mic* m, const short* sm, size_t count, unsigned c
                         body[i + 1] = t;
                     }
                 m->wire[0] = 0x80;
-                m->wire[1] = 100 & 0x7f;
+                m->wire[1] = (unsigned char)(g_payload_type & 0x7f);
                 put16(m->wire + 2, m->seq & 0xffff);
                 put32(m->wire + 4, m->ts);
                 memset(m->wire + 8, 0, 4);
@@ -138,11 +156,21 @@ static void* mic_thread(void* arg)
     unsigned long long buffers = 0, shared_frames = 0, up_frames = 0;
     uint32_t rpos = 0, upos = 0;
     const int hf_gain = getenv("NBT_MIC_HF_GAIN") ? atoi(getenv("NBT_MIC_HF_GAIN")) : 1;
+    const int prepro_on = !getenv("NBT_MIC_PREPRO") || atoi(getenv("NBT_MIC_PREPRO")) != 0;
+    const int prepro_gain = getenv("NBT_MIC_PREPRO_GAIN") ? atoi(getenv("NBT_MIC_PREPRO_GAIN")) : 1;
+    const unsigned prepro_rate = getenv("NBT_MIC_PREPRO_RATE") ? (unsigned)atoi(getenv("NBT_MIC_PREPRO_RATE")) : 44100;
+    int prepro = 0, base_gain, tel_up = 0;
+    unsigned tel_pos = 0;
+    long long tel_fed = 0;
+    unsigned long long tel_frames = 0, tel_pads = 0;
+    unsigned cur_rate = in_rate, cur_ch = in_ch;
+    long long next_check = 0;
     short tmp[512 * MICSHM_CHANNELS];
     (void)arg;
     memset(&m, 0, sizeof(m));
     m.s = -1;
     m.gain = getenv("NBT_MIC_GAIN") ? atoi(getenv("NBT_MIC_GAIN")) : 4;
+    base_gain = m.gain;
     m.per_packet = g_frames > 0 && g_codec != CODEC_OPUS ? (unsigned)g_frames : (unsigned)g_rate / 50;
     m.pkt = (short*)malloc(m.per_packet * 2 * (unsigned)g_channels);
     m.wire = (unsigned char*)malloc(12 + m.per_packet * 2 * (unsigned)g_channels + 16 + 8 + 1500);
@@ -171,7 +199,7 @@ static void* mic_thread(void* arg)
      * dialling, 0.1 s before or after its call state; natp opened the bus 0.25 s after us, got nothing, and the iPhone
      * got the raw microphones instead of natp's uplink; answered calls start it after natp has it). So for a call
      * our capture opens only after up to 1.5 s without natp's capture (a call only over CarPlay: no natp). */
-    if (g_call) {
+    if (g_call && !tel_mode()) {   /* no shim in the CarPlay-only call mode: no natp capture to wait for */
         const long long t0 = ms_now();
         struct micshm* ms = 0;
         while (!g_closing && !g_stop && ms_now() - t0 < 1500) {
@@ -183,9 +211,49 @@ static void* mic_thread(void* arg)
         say("mic: a call: %s after %lld ms", ms ? "natp's capture runs" : "no capture by natp, ours opens",
             ms_now() - t0);
     }
+    /* Siri (not a call): natp's noise-reduced microphone if nbt_knob gets handsfreed's AmxServerRecognition scenario
+     * for it (nbt_knob.cpp, "Siri over CarPlay"; not car-tested). We ask with SIRI_MIC_WANT and wait up to 0.8 s for
+     * SIRI_MIC_OK; our raw capture must not open first (one reader per bus: natp's scenario would get nothing). */
+    if (!g_call && prepro_on && !tel_mic_held()) {
+        const long long t0 = ms_now();
+        flag_set(SIRI_MIC_WANT, 0);
+        while (!g_closing && !g_stop && ms_now() - t0 < 800 && access(SIRI_MIC_OK, F_OK))
+            sleep_ms(20);
+        if (!access(SIRI_MIC_OK, F_OK)) {
+            prepro = 1;
+            cur_rate = prepro_rate;
+            cur_ch = 1;
+            c.endpoint = SIRI_MIC_ENDPOINT;
+            c.channels = 1;
+            c.rate = prepro_rate;
+            c.interleaved = 0;
+            m.gain = prepro_gain;
+        }
+        say("mic: Siri: %s after %lld ms", prepro ? "natp's noise-reduced microphone" : "none from natp, raw microphones",
+            ms_now() - t0);
+    }
+    if (tel_mic_held()) {   /* the call plan holds the microphone: nothing of ours opens (see the header) */
+        say("mic: the call plan holds the microphone: natp's uplink from the call path, no capture of ours");
+        r = 0;
+        h = 0;
+        goto opened;
+    }
     r = a.open(&h, &c);
+    if ((r || !h) && prepro) {
+        say("mic: %s: open failed (%d), raw microphones", SIRI_MIC_ENDPOINT, r);
+        prepro = 0;
+        cur_rate = in_rate;
+        cur_ch = in_ch;
+        c.endpoint = endpoint;
+        c.channels = in_ch;
+        c.rate = in_rate;
+        c.interleaved = in_ch > 1;
+        m.gain = base_gain;
+        h = 0;
+        r = a.open(&h, &c);
+    }
     if (r || !h) {
-        say("mic: %s: open failed (%d)", endpoint, r);
+        say("mic: %s: open failed (%d)", c.endpoint, r);
         goto out;
     }
     r = a.start(h);
@@ -194,15 +262,102 @@ static void* mic_thread(void* arg)
         a.close(&h);
         goto out;
     }
+    g_capturing = 1;
+opened:
     flag_set(MIC_FLAG, 0);
-    say("mic: %s %u Hz %u ch -> %s %d Hz %d ch, %u frames per packet, gain %d", endpoint, in_rate, in_ch,
+    say("mic: %s %u Hz %u ch -> %s %d Hz %d ch, %u frames per packet, gain %d", c.endpoint, cur_rate, cur_ch,
         codec_name(g_codec), g_rate, g_channels, m.per_packet, m.gain);
     last = ms_now();
     while (!g_closing && !g_stop) {
         void* buf = 0;
         size_t size = 0;
         struct micshm* ms;
-        if ((ms = mic_shared()) && ms->version >= 2 && ms->up_rate >= 8000 &&
+        if (tel_mic_held()) {   /* the CarPlay-only call mode's call: natp's uplink, or silence */
+            unsigned rate = 0;
+            int k;
+            const long long now = ms_now();
+            if (h) {
+                a.stop(h);
+                a.close(&h);
+                h = 0;
+                g_capturing = 0;
+                prepro = 0;
+                flag_clear(SIRI_MIC_WANT);   /* nbt_knob removes Siri's scenario */
+                say("mic: the call plan holds the microphone: our capture closed");
+            }
+            k = tel_uplink_read(&tel_pos, tmp, 512, &rate);
+            if (k > 0) {
+                const int gain = m.gain;
+                if (!tel_up)
+                    say("mic: natp's uplink from the call path (%u Hz), gain %d", rate, hf_gain);
+                tel_up = 1;
+                m.gain = hf_gain;
+                mic_samples(&m, tmp, (size_t)k, 1, rate);
+                m.gain = gain;
+                tel_frames += (unsigned long long)k;
+                tel_fed = now;
+                continue;
+            }
+            if (now - tel_fed >= 40) {   /* nothing for 40 ms: 20 ms of silence at the iPhone's rate */
+                const unsigned n = (unsigned)g_rate / 50;
+                unsigned i;
+                for (i = 0; i < n && i < 512; ++i)
+                    tmp[i] = 0;
+                mic_samples(&m, tmp, i, 1, (unsigned)g_rate);
+                tel_fed = now - 20;
+                ++tel_pads;
+            }
+            sleep_ms(5);
+            continue;
+        }
+        if (!h) {   /* the call plan let go (the call is over, or its path failed): our capture again */
+            cur_rate = in_rate;
+            cur_ch = in_ch;
+            c.endpoint = endpoint;
+            c.channels = in_ch;
+            c.rate = in_rate;
+            c.interleaved = in_ch > 1;
+            m.gain = base_gain;
+            if (a.open(&h, &c) || !h || a.start(h)) {
+                say("mic: open after the call plan failed");
+                if (h)
+                    a.close(&h);
+                h = 0;
+                break;
+            }
+            g_capturing = 1;
+            say("mic: the call plan let go: our capture (%s) again", c.endpoint);
+            last = ms_now();
+            continue;
+        }
+        if (prepro && ms_now() >= next_check) {   /* nbt_knob took the scenario back (a BMW call): raw microphones */
+            next_check = ms_now() + 200;
+            if (access(SIRI_MIC_OK, F_OK)) {
+                say("mic: Siri: natp's noise-reduced microphone taken back, raw microphones");
+                a.stop(h);
+                a.close(&h);
+                h = 0;
+                prepro = 0;
+                cur_rate = in_rate;
+                cur_ch = in_ch;
+                c.endpoint = endpoint;
+                c.channels = in_ch;
+                c.rate = in_rate;
+                c.interleaved = in_ch > 1;
+                m.gain = base_gain;
+                if (a.open(&h, &c) || !h || a.start(h)) {
+                    say("mic: open again failed");
+                    if (h)
+                        a.close(&h);
+                    h = 0;
+                    break;
+                }
+                last = ms_now();
+                continue;
+            }
+        }
+        ms = prepro ? 0 : mic_shared();   /* natp's capture during the scenario is the raw one: not taken */
+        if (ms && ms->version >= 2 && ms->up_rate >= 8000 &&
             (uint32_t)ms_now() - ms->up_stamp_ms < 300) {   /* natp's uplink during a CarPlay call: preferred */
             const uint32_t w = ms->up_wpos;
             const unsigned rate = ms->up_rate;
@@ -296,17 +451,21 @@ static void* mic_thread(void* arg)
                 reopens ? " after opening again" : "");
         reopens = 0;
         last = ms_now();
-        mic_samples(&m, (const short*)buf, size / (2 * in_ch), in_ch, in_rate);
+        mic_samples(&m, (const short*)buf, size / (2 * cur_ch), cur_ch, cur_rate);
     }
     if (h) {
         a.stop(h);
         a.close(&h);
     }
+    g_capturing = 0;
     say("mic: closed after %llu packets (%llu buffers, %llu frames from the hands-free capture, %llu from its uplink)",
         m.sent, buffers, shared_frames, up_frames);
+    if (tel_frames || tel_pads)
+        say("mic: the call path: %llu samples of natp's uplink, %llu times 20 ms of silence", tel_frames, tel_pads);
 out:
     encoder_close(m.enc);
     flag_clear(MIC_FLAG);
+    flag_clear(SIRI_MIC_WANT);
     net_close(m.s);
     free(m.pkt);
     free(m.wire);
@@ -316,7 +475,6 @@ out:
 void mic_start(const struct net_addr* to, const unsigned char key[32], int codec, int rate, int channels,
                int payload_type, int frames_per_packet, int call)
 {
-    (void)payload_type;
     mic_stop();
     if ((codec != CODEC_LPCM && codec != CODEC_OPUS) || rate < 8000 || channels < 1 || channels > 2) {
         say("mic: the iPhone's format (%s %d Hz %d ch) is not taken", codec_name(codec), rate, channels);
@@ -328,6 +486,7 @@ void mic_start(const struct net_addr* to, const unsigned char key[32], int codec
     g_rate = rate;
     g_channels = channels;
     g_frames = frames_per_packet > 0 && frames_per_packet <= 4096 ? frames_per_packet : 0;
+    g_payload_type = payload_type;
     g_call = call;
     g_closing = 0;
     g_on = !pthread_create(&g_thread, 0, mic_thread, 0);

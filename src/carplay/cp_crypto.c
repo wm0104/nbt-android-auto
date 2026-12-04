@@ -11,6 +11,8 @@
 #include "mbedtls/aes.h"
 #include "mbedtls/bignum.h"
 #include "mbedtls/chachapoly.h"
+#include "mbedtls/constant_time.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/hkdf.h"
 #include "mbedtls/md.h"
 #include "mbedtls/sha1.h"
@@ -241,6 +243,7 @@ int srp_start(struct srp* s, const char* user, const char* password)
     mbedtls_mpi_free(&k);
     mbedtls_mpi_free(&t);
     mbedtls_mpi_free(&B);
+    mbedtls_platform_zeroize(h, sizeof(h));   /* the last hash: k, but x (from the PIN) was in it before */
     return r ? -1 : 0;
 }
 
@@ -303,9 +306,12 @@ int srp_verify(struct srp* s, const unsigned char* A, unsigned An, const unsigne
     mbedtls_mpi_free(&b);
     mbedtls_mpi_free(&S);
     mbedtls_mpi_free(&t);
-    if (r)
+    if (r) {
+        mbedtls_platform_zeroize(sb, sizeof(sb));
         return -1;
+    }
     sha512_of(K, sb, sn, 0, 0);
+    mbedtls_platform_zeroize(sb, sizeof(sb));   /* S, the premaster secret */
     sha512_of(hn, nb, SRP_BYTES, 0, 0);
     sha512_of(hg, &five, 1, 0, 0);
     for (i = 0; i < 64; ++i)
@@ -319,8 +325,10 @@ int srp_verify(struct srp* s, const unsigned char* A, unsigned An, const unsigne
     mbedtls_sha512_update(&c, s->B, SRP_BYTES);
     mbedtls_sha512_update(&c, K, 64);
     sha512_end(&c, m);
-    if (memcmp(m, M1, 64))
+    if (mbedtls_ct_memcmp(m, M1, 64)) {   /* constant time: no timing hint about the right proof */
+        mbedtls_platform_zeroize(K, 64);
         return -1;
+    }
     sha512_start(&c);
     mbedtls_sha512_update(&c, pa, SRP_BYTES);
     mbedtls_sha512_update(&c, M1, 64);

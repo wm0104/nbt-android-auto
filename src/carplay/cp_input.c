@@ -79,6 +79,8 @@ static void line(const char* l)
     }
     if (sscanf(l, "K %u %d", &code, &value) != 2)
         return;
+    if (value && (code == 85 || code == 126 || code == 127 || code == 87 || code == 88))
+        audio_key_ms = ms_now();   /* the driver's media key: no more play after a call (cp_audio.c) */
     switch (code) {
     case 19:
     case 20:
@@ -141,6 +143,20 @@ static void line(const char* l)
         if (value)
             airplay_siri();
         break;
+    case 65538:   /* NAVIGATION (nbt_knob, "NAV to CarPlay / Android Auto"): the navigation app, requestUI maps: */
+        if (value) {
+            char url[96] = "maps:", b[96];
+            const int k = file_read("/var/opt/hmi/data/rw/NbtAndroidAutoRT/carplay.nav-url", b, sizeof(b) - 1);
+            if (k > 0) {
+                b[k] = 0;
+                b[strcspn(b, "\r\n")] = 0;
+                if (b[0])
+                    snprintf(url, sizeof(url), "%s", b);
+            }
+            airplay_request_ui(url);
+            say("input: NAV: the iPhone asked for %s (requestUI; carplay.nav-url replaces it)", url);
+        }
+        break;
     case 79:
         if (value && access("/fs/ram3/nbt-aa-call", F_OK) == 0)
             say("input: phone button, call %d: the car's telephone has it, iDrive answers / ends it", g_call_status);
@@ -163,11 +179,14 @@ static void line(const char* l)
     }
 }
 
+/* A line longer than the buffer (nbt_knob's are under 50 bytes) is skipped up to its end and the lines after it are
+ * read as usual (2026-12-03; before, its start was dropped and its tail read as a line of its own), as the GPL fork of
+ * this code ("Modified by OrpheeGT") skips an oversized message of its link instead of ending. */
 static void* input_thread(void* arg)
 {
     char buf[512];
-    unsigned n = 0;
-    int fd;
+    unsigned n = 0, skipped = 0;
+    int fd, skipping = 0;
     (void)arg;
     /* read and write: the FIFO never reports end of file while nbt_knob is restarted */
     fd = open(g_opt.input, O_RDWR);
@@ -178,10 +197,14 @@ static void* input_thread(void* arg)
     say("input: key lines from %s", g_opt.input);
     while (!g_stop) {
         ssize_t r;
-        if (n >= sizeof(buf) - 1)   /* a line longer than the buffer: dropped */
-            n = 0;
-        r = read(fd, buf + n, sizeof(buf) - 1 - n);
         char *p, *e;
+        if (n >= sizeof(buf) - 1) {   /* no line end in a full buffer: the rest of this line is skipped too */
+            if (!skipping && skipped++ < 5)
+                say("input: a line longer than %u bytes: skipped", (unsigned)sizeof(buf) - 1);
+            skipping = 1;
+            n = 0;
+        }
+        r = read(fd, buf + n, sizeof(buf) - 1 - n);
         if (r < 0 && errno == EINTR)
             continue;
         if (r <= 0)
@@ -191,7 +214,9 @@ static void* input_thread(void* arg)
         p = buf;
         while ((e = strchr(p, '\n')) != 0) {
             *e = 0;
-            if (airplay_connected())
+            if (skipping)   /* the end of the skipped line */
+                skipping = 0;
+            else if (airplay_connected())
                 line(p);
             p = e + 1;
         }

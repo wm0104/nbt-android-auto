@@ -22,7 +22,9 @@ Used whenever `nbt_decoder` is installed, at 60 fps; no file is needed. Optional
 | `decoder.stale` | Milliseconds without a new picture before the window is hidden (default 5000, `0` = never) |
 | `decoder.800` | Full screen: the old 800x480 picture stretched to 1280x480. Default (without it): sharp, the phone draws 1280x720 with its interface in the top 480 rows, shown 1:1 (`--rows 480`); 2.4x the pixels to decode on the CPU |
 | `decoder.sw` | Software decoding (FFmpeg on the CPU) instead of the car's own H.264 decoder (`--hw`, see below; the default since 2026-11-27). "Use software decoder *" in iDrive's Advanced settings; applies after a reboot. (`decoder.hw` is no longer read) |
-| `decoder.panelx`, `decoder.panely` | The box's position in Android Auto's window (default: right edge at 1259, y 96) |
+| `decoder.panelx`, `decoder.panely` | The box's position in Android Auto's window (default: right edge at 1259, y 96; see [Overlay placement](#overlay-placement)) |
+| `decoder.altoverlay` | "Alternative overlay position" in Advanced: the trip computer box next to the phone's navigation bar, lower (the volume popup and the frame rate box stay) (read every second, see [Overlay placement](#overlay-placement)) |
+| `decoder.cpbar`, `decoder.aabar` | Pixels: the width of CarPlay's dock / Android Auto's rail, in place of the provisional 140 / 110 while they are measured ([CAR_INPUTS.md](CAR_INPUTS.md#cp-navbar-width)) |
 | `decoder.fuelscale` | Microlitres of fuel per count of CDS `engine.consumption`, x1000 (default 1000), for the box's instantaneous consumption |
 | `decoder.panelbg` | The box's background as hex RRGGBBAA (default 000000B4, translucent black; FF = opaque). Text and icons are white on a dark background and black on a light one; the 1 px outline is derived from it (lighter on dark, darker on light). Grey is exact; with a coloured one red and blue may come out swapped (not traced) |
 | `decoder.panelflip` | The box's bitmap: 1 rows reversed, 2 columns reversed, 3 both (default 0) |
@@ -256,9 +258,9 @@ A box at x 875, y 96, 384x167 with a "Trip computer" title line (20 px from the 
   The 12 V battery voltage is not available to iDrive: not in CDS, not in the MOST proxies, not in the Jacinto
   system registers (GPIO only).
 - In split screen (window 800 wide): no box.
-- Long roller push (700 ms, `NBT_PUSH_LONG_MS`, `nbt_knob`): short-term average speed on / off. On, it averages the
-  current speed (CDS `driving.speedActual`) from that moment and shows it at the end of the title line; a short push
-  is still play / pause (now on the release).
+- Short-term average speed: on / off from the cluster's overlay menu (a long roller push, `nbt_knob`, 2026-12-03;
+  until then the long push itself). On, it averages the current speed (CDS `driving.speedActual`) from that moment and
+  shows it at the end of the title line; `/fs/ram3/nbt-aa-avgspeed-now` holds it for the menu.
 - At the start of each session the box is hidden unless "Show info overlay" is ticked in iDrive's Settings
   (flag file `panel-at-start` in the package; default off; ticking or unticking it also shows / hides the box at
   once). There is no other switch: in full width the box's process always runs; while
@@ -268,20 +270,44 @@ A box at x 875, y 96, 384x167 with a "Trip computer" title line (20 px from the 
 - Small box ("Widget size" in iDrive's Android Auto page, full width only, `decoder.panelsize`; user 2026-11-23):
   Full width / Small / Trip only / Car only, each press takes the next; Small is the default. The full box is 384 px wide and its lines need it (up to 365 px
   of text at 22 px), which brings it close to Waze's controls in full width. The paged one is 256 px wide with at most
-  two values per line: page "Trip" = start and duration, distance, average consumption, average speed; page "Car" =
+  two values per line: page "Trip" = start and duration, distance, average consumption, average speed; page "Vehicle" ("Car" until 2026-12-03) =
   range and tank, instantaneous consumption, outside temperature and battery, coolant and oil. The short-term average
   speed is at the end of the title on both pages while it runs; otherwise two dots there show the page, as Android
   Auto shows pages (same size, the current one white, the other grey). As tall as the full box. Small: page 2 while
-  `/fs/ram3/nbt-aa-panel-page2` exists (nbt_knob: a double push of the steering wheel roller goes page 1,
-  page 2, off, page 1; until 2026-11-28 long NAV did); each
-  session starts on page 1; a page change is drawn and uploaded at once (not waiting for the once-a-second update).
+  `/fs/ram3/nbt-aa-panel-page2` exists (the cluster's overlay menu: Trip / Vehicle / Hidden / Large, see
+  [CLUSTER-LISTS.md](CLUSTER-LISTS.md); a double push until 2026-12-03, long NAV until 2026-11-28); each session starts
+  on page 1, on page 2 while `decoder.panelpage2` exists in the package (the menu's "Vehicle" keeps it); a page change
+  is drawn and uploaded at once (not waiting for the once-a-second update).
   Trip only / Car only: one page, no dots.
+
+## Overlay placement
+
+Everything nbt_decoder draws over the picture (the trip computer box, the volume popup, the frame rate box) stays clear
+of the phone's navigation bar: CarPlay's dock and Android Auto's rail, which run down the driver's side
+(`/fs/ram3/nbt-aa-drive-side`, written by native_service; see [CAR_INPUTS.md](CAR_INPUTS.md#drive-side-source)).
+2026-12-03, not car-tested.
+
+| | Default | "Alternative overlay position" (`decoder.altoverlay`, off by default) |
+|---|---|---|
+| Volume popup | centred as before; pushed past the bar only if it would reach it | as by default |
+| Trip computer box | the edge away from the bar (right edge as before; left edge, 21 px in, with the bar on the right) | next to the bar, 33 px into its assumed width (x 107 with CarPlay's 140 and a left bar), at y 224 |
+| Frame rate box | the top corner, past the bar's width when the bar is on that side (x 12 + the bar's width with a left bar) | as by default |
+
+"Next to the bar" is the left edge of the usable picture with the bar on the left (left-hand drive) and its right edge
+with the bar on the right. The bar's width differs: CarPlay 140 px, Android Auto 110 px, both provisional (a little
+wider than they look, so the overlays rather keep away too far; `CAR-INPUT(cp-navbar-width)` /
+`CAR-INPUT(aa-navbar-width)`), with `decoder.cpbar` / `decoder.aabar` as overrides while they are measured. The phone
+comes from `kind=` in `/fs/ram3/nbt-aa-state` (CarPlay's width until one is known). The trip box's alternative place is
+the one the user chose in the car (2026-12-03, final: 128 px below its default height, 33 px into the bar).
+All of it is read once a second and applies at once: what is in the picture moves (log line `overlays:`).
+`decoder.panelx` / `decoder.panely` still place the box exactly.
 
 ## Volume popup
 
 iDrive's own volume popup is behind Android Auto's / CarPlay's picture, so the decoder draws one into the picture, in
-the same subpicture as the trip box: the stock look (a photo of the car's screen, 2026-11-27), 604x84, centred, its
-middle at 2/3 of the height. A dark translucent panel (corners and outline as the trip box's), the speaker (crossed out when muted), a
+the same subpicture as the trip box: the stock look (a photo of the car's screen, 2026-11-27), but 540x84 (64 px
+narrower than the stock 604, so it clears the trip box at its alternative place, user 2026-12-03), centred, its
+middle at 2/3 of the height (clear of the phone's navigation bar, or next to it: [Overlay placement](#overlay-placement)). A dark translucent panel (corners and outline as the trip box's), the speaker (crossed out when muted), a
 dark bar with a light outline and a cream fill with a bright end, and below it "Entertainment" (bold DejaVu Sans) where
 the stock popup names the audio.
 

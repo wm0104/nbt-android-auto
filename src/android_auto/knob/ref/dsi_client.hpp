@@ -32,6 +32,11 @@ public:
     // Valid only from within callbacks (connection thread).
     bool sendRequest(uint32_t requestId, const std::vector<uint8_t>& payload);
     bool setNotification(uint32_t attr);
+    // NBT-Project change (2026-12-03): the same with the stream's last argument set (0 in both calls above, and in the
+    // library's own setNotification). Taken to be a registration / update id: NOT verified (CAR-INPUT(am-registration),
+    // the CarPlay-only call mode). requestType 0x100 = request (as sendRequest), 0x101 = notification (as
+    // setNotification).
+    bool sendStream(uint32_t requestType, uint32_t id, const std::vector<uint8_t>& payload, uint32_t updateId);
 
     // payload helpers (DSI stream encodings: 4-byte aligned from payload start)
     static void putU32(std::vector<uint8_t>& v, uint32_t x);

@@ -1,6 +1,6 @@
 # nbt_reset - "Restart system" on the Android Auto page
 
-Multimedia -> **Android Auto** -> **Restart system** -> "Restart the head unit now?" -> **Restart now**
+ConnectedDrive -> **CarPlay / Android Auto** -> **Restart system** -> "Restart the head unit now?" -> **Restart now**
 (pages 33 / 34 of `src/idrive/NbtAndroidAuto.xml`, code in `src/idrive/aa_entry_plugin.cpp`). Until 2026-11-12 this was
 a separate plugin ("Restart iDrive" under Multimedia).
 

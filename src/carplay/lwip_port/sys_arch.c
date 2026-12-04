@@ -9,6 +9,7 @@
 #include <time.h>
 #include "lwip/opt.h"
 #include "lwip/sys.h"
+#include "cp_clock.h"
 
 struct sys_sem {
     pthread_mutex_t m;
@@ -43,17 +44,9 @@ void sys_init(void)
 {
 }
 
-/* absolute CLOCK_REALTIME time ms from now (condition variables wait against the realtime clock) */
-static void deadline(struct timespec* t, u32_t ms)
-{
-    clock_gettime(CLOCK_REALTIME, t);
-    t->tv_sec += ms / 1000;
-    t->tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (t->tv_nsec >= 1000000000L) {
-        t->tv_sec++;
-        t->tv_nsec -= 1000000000L;
-    }
-}
+/* Timed waits (semaphores, a mailbox's arrivals) run on CLOCK_MONOTONIC (2026-12-03; before, CLOCK_REALTIME: the car
+ * sets its wall clock while running, which ended lwIP's timeouts early or stretched them): those condition variables
+ * are made with cond_init_mono() and their deadlines come from deadline_mono() (cp_clock.h, cp_util.c). */
 
 /* ---- semaphores ---- */
 
@@ -63,7 +56,7 @@ err_t sys_sem_new(sys_sem_t* sem, u8_t count)
     if (!s)
         return ERR_MEM;
     pthread_mutex_init(&s->m, 0);
-    pthread_cond_init(&s->c, 0);
+    cond_init_mono(&s->c);
     s->count = count;
     *sem = s;
     return ERR_OK;
@@ -85,7 +78,7 @@ u32_t sys_arch_sem_wait(sys_sem_t* sem, u32_t timeout)
     struct timespec until;
     int r = 0;
     if (timeout)
-        deadline(&until, timeout);
+        deadline_mono(&until, timeout);
     pthread_mutex_lock(&s->m);
     while (!s->count) {
         if (timeout) {
@@ -160,7 +153,7 @@ err_t sys_mbox_new(sys_mbox_t* mbox, int size)
     }
     b->size = size;
     pthread_mutex_init(&b->m, 0);
-    pthread_cond_init(&b->not_empty, 0);
+    cond_init_mono(&b->not_empty);   /* the only one with a timed wait */
     pthread_cond_init(&b->not_full, 0);
     *mbox = b;
     return ERR_OK;
@@ -217,7 +210,7 @@ u32_t sys_arch_mbox_fetch(sys_mbox_t* mbox, void** msg, u32_t timeout)
     struct timespec until;
     void* m;
     if (timeout)
-        deadline(&until, timeout);
+        deadline_mono(&until, timeout);
     pthread_mutex_lock(&b->m);
     while (!b->count) {
         if (timeout) {

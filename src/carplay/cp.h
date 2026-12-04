@@ -37,6 +37,7 @@ int file_write(const char* path, const void* data, unsigned n);   /* through nam
 int state_read(const char* name, void* buf, unsigned size);
 int state_write(const char* name, const void* data, unsigned n);
 void flag_set(const char* path, const char* text);   /* a RAM flag file (text may be 0: empty) */
+void airplay_request_ui(const char* url);            /* the iPhone shows that CarPlay app (cp_airplay.c) */
 void flag_clear(const char* path);
 
 /* ---- options (nbt_carplay.c) ---- */
@@ -61,6 +62,8 @@ struct cp_options {
     int wireless;                      /* --wireless: the iPhone over the bridge board (docs/WIRELESS-BRIDGE.md) */
     int pause_hidden;                  /* NBT_AA_BG_FOCUS=1: no frames to the decoder while the page is not on screen */
     char device_id[18], bt_id[18];     /* AirPlay deviceID and bluetoothIDs (wireless: the board's Wi-Fi / BT) */
+    int right_hand_drive;              /* /info rightHandDrive: NBT_DRIVE_SIDE=right (native_service, the car's side) */
+    int rounded;                       /* "Prefer rounded corners" (carplay.rounded in the package): else square ones */
 };
 extern struct cp_options g_opt;
 extern volatile int g_stop;            /* the whole program ends */
@@ -174,6 +177,7 @@ enum { CODEC_NONE, CODEC_LPCM, CODEC_AAC_LC, CODEC_OPUS };
 int audio_format(unsigned long long format, int* codec, int* rate, int* channels);   /* 0 = taken */
 const char* codec_name(int codec);
 extern volatile int audio_playing;   /* the iPhone's playback state (iAP2 NowPlaying): 1 playing */
+extern volatile long long audio_key_ms;   /* the last media key from nbt_knob (cp_input.c): play after a call stops */
 void audio_set_playing(int playing); /* cp_iap2.c, from NowPlaying */
 void audio_call_state(int on);        /* cp_iap2.c: the iPhone has a call (1) / none (0) */
 void input_media_key(unsigned code);  /* cp_input.c: the media HID now (1 play, 2 pause) */
@@ -195,6 +199,7 @@ void encoder_close(struct encoder* e);
 void mic_start(const struct net_addr* to, const unsigned char key[32], int codec, int rate, int channels,
                int payload_type, int frames_per_packet, int call);   /* call: audioType telephony */
 void mic_stop(void);
+int mic_capture_open(void);   /* our own capture is open (cp_tel.c: the microphone is not down yet) */
 
 /* ---- cp_input.c: nbt_knob's key lines ---- */
 

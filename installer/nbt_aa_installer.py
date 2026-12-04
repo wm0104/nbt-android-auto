@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """NBT Android Auto installer.
 
-Writes the Android Auto package (service + iDrive "Android Auto" entry under Multimedia) to a BMW NBT head unit over
+Writes the Android Auto package (service + iDrive "Android Auto" entry under ConnectedDrive) to a BMW NBT head unit over
 SSH. The user only enters the head unit's IP address and the root password (and, if the search does not find it, the
 address of the car's gateway); nothing is stored on the computer.
 
@@ -60,7 +60,7 @@ T = {
     'logs': '保存诊断日志',
     'intro': '用 ENET 网线连接电脑与车辆，打开点火开关，然后输入车机 IP 地址和 root 密码。',
     'confirm_uninstall': '确定从 NBT 车机移除 CarPlay / Android Auto？',
-    'done_install': '安装完成。请长按音量电源键约 30 秒重启 iDrive，然后进入「多媒体 → CarPlay / Android Auto」。',
+    'done_install': '安装完成。请长按音量电源键约 30 秒重启 iDrive，然后进入「互联驾驶 → CarPlay / Android Auto」。',
     'done_uninstall': '已卸载。下次重启 iDrive 后，菜单项将消失。',
     'busy': '请稍候…',
     'rebooting': '正在通过车辆网关重启车机…',
@@ -540,6 +540,8 @@ def run_gui(args):
     try:
         manifest = json.loads((payload_dir() / 'manifest.json').read_text(encoding='utf-8'))
         log('安装包：%s（%d 个文件）' % (manifest.get('version', '?'), len(manifest['files'])))
+        if manifest.get('localization', {}).get('native_ui') == 'upstream':
+            log('已汉化安装器和车机菜单；行程、音量浮窗及仪表电话列表沿用上游显示语言。')
     except Exception as exc:
         log('%s：安装文件：%s' % (tr('error'), exc))
     if paramiko is None:

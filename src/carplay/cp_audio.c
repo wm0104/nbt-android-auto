@@ -25,8 +25,10 @@
 #include "cp.h"
 #include "cp_a2i.h"
 #include "cp_bplist.h"
+#include "cp_callplan.h"
 #include "cp_callshm.h"
 #include "cp_crypto.h"
+#include "cp_tel.h"
 
 #define RATE 48000
 #define SOURCE_FILE "/fs/ram3/nbt-aa-source"
@@ -382,8 +384,8 @@ static void* stream_thread(void* arg)
             s->started = 1;
             s->first_sample = get32(p + 4);
             s->origin_ms = ms_now();
-            say("audio %d (%s): first packet, %s %u Hz %u channel(s), %u bytes", s->type, s->audio_type,
-                codec_name(s->codec), s->rate, s->channels, m);
+            say("audio %d (%s): first packet, %s %u Hz %u channel(s), %u bytes, RTP payload type %u", s->type,
+                s->audio_type, codec_name(s->codec), s->rate, s->channels, m, p[1] & 0x7fu);
         }
         if (s->dec) {   /* AAC-LC / Opus: s->rate and s->channels become the decoder's output */
             const int k = decoder_run(s->dec, pcm, m, dec, 5760);
@@ -407,6 +409,16 @@ static void* stream_thread(void* arg)
         if (s->wav) {
             fwrite(s->dec ? (const void*)dec : (const void*)pcm, 1, m & ~1u, s->wav);
             s->wav_bytes += m & ~1u;
+        }
+        if (s->type == 100) {   /* the CarPlay-only call mode: the ringtone / the voice to their paths (cp_tel.c) */
+            const int route = tel_route(s->audio_type);
+            const short* in = s->dec ? dec : (const short*)pcm;
+            if (route == CP_ROUTE_RING)
+                tel_ring_pcm(in, frames, (unsigned)s->channels, (unsigned)s->rate);
+            else if (route == CP_ROUTE_CALL)
+                tel_call_pcm(in, frames, (unsigned)s->channels, (unsigned)s->rate);
+            if (route != CP_ROUTE_MIX)
+                frames = 0;   /* on its path, or dropped while the path comes up: never in the media mix */
         }
         pthread_mutex_lock(&g_m);
         if (s->queue == Q_MEDIA && media_quiet())
@@ -480,6 +492,7 @@ int audio_stream_open(int type, const char* audio_type, unsigned long long forma
         return -1;
     }
     s->on = 1;
+    tel_stream(audio_type, 1);
     if (!strcmp(audio_type, "telephony")) {
         s->call = 1;
         if (g_cs) {
@@ -499,24 +512,39 @@ int audio_stream_open(int type, const char* audio_type, unsigned long long forma
 
 /* Music after the iPhone's call (user 2026-12-01): iOS pauses it for the call and resumes it itself, but the YouTube app
  * sometimes stays paused. So if the music played when the call began (the iPhone reports the call before its pause for
- * it, car 2026-12-01; music paused before the call is left paused), an explicit Play (media HID 1, not play / pause:
- * nothing happens if it plays already) goes 2 s after the call's end (iOS resumed about 1.5 s after it, car 2026-12-01)
- * unless it plays again by then, once more 2 s later if still not. */
+ * it, car 2026-12-01; music paused before the call is left paused), an explicit Play (media HID 1: nothing happens if
+ * it plays already) goes 2 s after the call's end (iOS resumed about 1.5 s after it, car 2026-12-01) unless it plays
+ * again by then.
+ * Car 2026-12-03, five calls: after outgoing ones that Play worked; after incoming ones it was ignored twice (2 s and
+ * 4 s), and once the iPhone resumed the music and paused it again 0.6 s later; the driver's play / pause (the HID's
+ * play and pause together) 20 s later worked. So the tries go on longer, 2, 4, 7, 10 and 15 s after the end, the
+ * first a Play, the later ones the driver's play / pause (sent only while the iPhone reports paused, so it plays),
+ * each only while not playing, and none after a media key of the driver's (audio_key_ms) since the call's end. */
+volatile long long audio_key_ms;
+
 static void* call_play_thread(void* arg)
 {
+    static const unsigned waits[] = {2000, 2000, 3000, 3000, 5000};
     const unsigned gen = (unsigned)(size_t)arg;
-    int tries;
-    for (tries = 1; tries <= 2; ++tries) {
-        sleep_ms(2000);
+    const long long end = ms_now();
+    unsigned tries;
+    for (tries = 1; tries <= sizeof(waits) / sizeof(waits[0]); ++tries) {
+        sleep_ms(waits[tries - 1]);
         if (gen != g_call_gen)
             return 0;   /* another call began */
+        if (audio_key_ms > end) {
+            say("audio: after the call: a media key of the driver's, no more play from us");
+            return 0;
+        }
         if (audio_playing) {
             say("audio: after the call: music plays%s", tries == 1 ? " (the iPhone resumed it)" : "");
             return 0;
         }
-        input_media_key(1);
-        say("audio: after the call: music did not play again, play sent (%d)", tries);
+        input_media_key(tries == 1 ? 1 : 3);
+        say("audio: after the call: music did not play again, %s sent (%u)", tries == 1 ? "play" : "play / pause",
+            tries);
     }
+    say("audio: after the call: music still paused, left so");
     return 0;
 }
 
@@ -555,6 +583,7 @@ void audio_stream_close(int type)
         decoder_close(s->dec);
         s->dec = 0;
         say("audio %d (%s): closed after %llu packets", s->type, s->audio_type, s->packets);
+        tel_stream(s->audio_type, 0);
         if (!strcmp(s->audio_type, "telephony") && g_calls > 0)
             --g_calls;
         if (!g_calls && g_cs)

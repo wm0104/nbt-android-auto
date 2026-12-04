@@ -131,7 +131,7 @@ def start(emulator, image):
                      cwd=str(emulator), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, creationflags=flags)
     print("emulator started with", image)
-    print("  the entry shows up under Multimedia about 2 minutes after the start (the HMI loads the plugin late)")
+    print("  the entry shows up under ConnectedDrive about 2 minutes after the start (the HMI loads the plugin late)")
     print("  its log: %s (newest run-*), NBT_AA_PLUGIN_LOG_BEGIN after about 45 s"
           % (runner / "runs" / "run-*" / "serial_com1.log"))
 

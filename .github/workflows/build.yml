@@ -3,7 +3,8 @@
 # "Building on GitHub"). On the default branch it also publishes a release: the Windows installer (.exe, double-click)
 # and the Python installer with its payload (ZIP), no sources (GitHub adds its source archives itself), described by the
 # commits since the previous release.
-# The zh-cn branch packages the Chinese installers as workflow artifacts.
+# The zh-cn branch packages the published programs with Chinese menus and installer as artifacts.
+# workflow_dispatch's full-source mode uses the private QNX environment for the translated native programs too.
 #
 # Everything build_all.py needs in local/ comes from one encrypted archive, local.7z: the same files as on a PC
 # (QNX650/, qnxconfig/, hmi-libs/, pem/, password.txt). Two secrets (Settings > Secrets and variables > Actions >
@@ -17,6 +18,14 @@ name: build
 on:
   push:
   workflow_dispatch:
+    inputs:
+      build_mode:
+        description: '中文发布包打包或 QNX 完整源码编译'
+        type: choice
+        options:
+          - release-localization
+          - full-source
+        default: release-localization
 
 concurrency:
   group: build-${{ github.ref }}
@@ -27,6 +36,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref != 'refs/heads/zh-cn' || inputs.build_mode == 'full-source'
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -160,3 +170,40 @@ jobs:
           name: build-log-${{ github.run_number }}-${{ steps.short.outputs.sha }}
           path: build/qnx-build-*/build.log
           if-no-files-found: ignore
+
+  package-chinese-release:
+    if: github.ref == 'refs/heads/zh-cn' && inputs.build_mode != 'full-source'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Prepare verified release and Chinese resources
+        run: |
+          python -m py_compile installer/nbt_aa_installer.py scripts/package_chinese_release.py src/idrive/make_aa_entry_resources.py
+          python scripts/package_chinese_release.py
+      - name: Build Chinese Windows installer
+        run: |
+          python -m pip install --quiet pyinstaller "paramiko>=3.4,<4"
+          ./installer/build_windows.ps1 -Python (Get-Command python).Source
+          Copy-Item installer/dist/NBT-AndroidAuto-Installer.exe release/NBT-AndroidAuto-Installer-2026.12.04.13-fbab094a-zh-CN-menus.exe
+      - name: Verify and checksum installers
+        run: |
+          python scripts/verify_chinese_package.py
+          Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            $digest = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$digest  $($_.Name)"
+          } | Set-Content -Encoding ascii release/SHA256SUMS.txt
+      - name: Upload Chinese release installers
+        uses: actions/upload-artifact@v6
+        with:
+          name: nbt-android-auto-2026.12.04-zh-CN-menus
+          path: release/*
+          if-no-files-found: error

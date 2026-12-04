@@ -33,6 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "cp.h"
+#include "cp_clock.h"
 #include "cp_usb.h"
 
 #define APPLE 0x05ac
@@ -327,9 +328,9 @@ static int open_bulk(struct usbd_device* dev, unsigned cfg, unsigned ifc, unsign
     p_in->buf = (unsigned char*)usbd_alloc(size);
     p_out->buf = (unsigned char*)usbd_alloc(size);
     pthread_mutex_init(&p_in->m, 0);
-    pthread_cond_init(&p_in->c, 0);
+    cond_init_mono(&p_in->c);   /* wait_done waits on CLOCK_MONOTONIC */
     pthread_mutex_init(&p_out->m, 0);
-    pthread_cond_init(&p_out->c, 0);
+    cond_init_mono(&p_out->c);
     return p_in->urb && p_out->urb && p_in->buf && p_out->buf ? 0 : -1;
 }
 
@@ -423,7 +424,7 @@ static void ncm_notifications(struct usb* u)
     u->ncm_int.urb = usbd_alloc_urb(0);
     u->ncm_int.buf = (unsigned char*)usbd_alloc(64);
     pthread_mutex_init(&u->ncm_int.m, 0);
-    pthread_cond_init(&u->ncm_int.c, 0);
+    cond_init_mono(&u->ncm_int.c);
     u->have_int = u->ncm_int.urb && u->ncm_int.buf;
 }
 
@@ -621,13 +622,9 @@ static int wait_done(struct usb_pipe* p, unsigned ms)
 {
     struct timespec t;
     int r = 0, d;
-    clock_gettime(CLOCK_REALTIME, &t);
-    t.tv_sec += ms / 1000;
-    t.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (t.tv_nsec >= 1000000000L) {
-        t.tv_sec++;
-        t.tv_nsec -= 1000000000L;
-    }
+    /* CLOCK_MONOTONIC (2026-12-03): the car sets its wall clock while running; against CLOCK_REALTIME a jump ended a
+     * healthy transfer's wait at once or stretched it */
+    deadline_mono(&t, ms);
     pthread_mutex_lock(&p->m);
     while (!p->done && (r == 0 || r == EINTR))
         r = pthread_cond_timedwait(&p->c, &p->m, &t);

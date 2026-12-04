@@ -20,15 +20,20 @@
  * "comm" are iAP2 bytes. Ours go back as the command iAPSendMessage {data} on the event connection. cp_iap2.c runs
  * the link (identification, authentication again) as long as the stream lasts.
  */
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 #include "cp.h"
 #include "cp_bplist.h"
+#include "cp_clock.h"
 #include "cp_crypto.h"
+#include "cp_tel.h"
+#include "mbedtls/platform_util.h"
 
 #define MAIN_UUID "e5f7a68d-7b0f-4305-984b-974f677a150b"
 #define DEVICE_ID (g_opt.device_id[0] ? g_opt.device_id : "02:00:00:00:00:02")
@@ -36,6 +41,10 @@
 #define IAP_STREAM_UUID "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
 #define FEATURES 0x615653aee2ULL
 #define PLIST "application/x-apple-binary-plist"
+/* The RTP payload type of our microphone packets: 100, as sent since the first CarPlay calls (car-tested). Nothing in
+ * the SETUP names one; cp_mic.c now uses the value it is given instead of its own constant (2026-12-03, as the GPL fork
+ * of this code). The iPhone's own packets on stream 100 log theirs (cp_audio.c "first packet"), to compare. */
+#define MIC_PAYLOAD_TYPE 100
 
 /* ---- our identity (persistent: state file airplay-identity) and the iPhones paired with us (airplay-pairings) ---- */
 
@@ -251,6 +260,11 @@ struct session {
 };
 
 static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;   /* g_cur and event sends */
+/* The current session: the last one that finished pair-verify (2026-12-03; before, the last connection, also one that
+ * only asked for /info). The screen, the audio streams and the microphone belong to the whole process: only the
+ * current session sets them up (SETUP of streams), tears them down (TEARDOWN) or ends them with its own end; a SETUP of
+ * streams from an older session is refused (403), its TEARDOWN ignored, as in the GPL fork of this code ("Modified by
+ * OrpheeGT"). Before, an older session's SETUP or end closed the current one's screen and sound. */
 static struct session* g_cur;
 static int g_sessions;
 static const struct iap2_carplay* g_wireless;              /* wireless: the iAP2 tunnel's CarPlay parameters */
@@ -369,8 +383,11 @@ static unsigned char* build_response(const struct request* q, const struct respo
 {
     char head[512];
     int k = snprintf(head, sizeof(head), "%s %d %s\r\n", q->protocol, a->status,
-                     a->status == 200 ? "OK" : a->status == 400 ? "Bad Request" : a->status == 404 ? "Not Found"
-                                                                                                  : "Internal Server Error");
+                     a->status == 200   ? "OK"
+                     : a->status == 400 ? "Bad Request"
+                     : a->status == 403 ? "Forbidden"
+                     : a->status == 404 ? "Not Found"
+                                        : "Internal Server Error");
     unsigned char* out;
     if (a->type)
         k += snprintf(head + k, sizeof(head) - k, "Content-Type: %s\r\n", a->type);
@@ -488,11 +505,264 @@ static void format(struct bp* list, int type, const char* audio_type, unsigned l
 #define F_PHONE 0x54ULL
 #define F_MEDIA 0x8800ULL
 #define F_MIC 0x14ULL
+#define F_8K_MONO 0x04ULL    /* the CarPlay-only call mode: telephony at the NAD links' rate (cp_tel.c) */
+#define F_16K_MONO 0x10ULL
 #define F_W_ASSISTANT 0x60000000ULL
 #define F_W_NAVIGATION 0x40000000ULL
 #define F_W_PHONE 0x70000000ULL
 #define F_W_MIC 0x10000000ULL
 #define F_W_MEDIA_AAC 0xc00000ULL
+
+/* "Prefer rounded corners" (Advanced, carplay.rounded; user 2026-12-03): unticked (the default) square corners, ticked
+ * CarPlay's own rounded ones. The keys are those ChairPlay (GPL-3.0, its display.corners, square by default; car-proven
+ * there) sends, written here again: square = cornerMasks true in the main display's description (the screen masks its
+ * corners itself, so the iPhone draws none) and no safe area in the view area when none is set; rounded = neither, a
+ * full-screen safe area drawn over, which is what this code sent before (the iPhone's rounded default). A guessed
+ * cornerRadius key, sent for "rounded" until now, did nothing (car 2026-12-03: rounded either way) and is gone. */
+
+/* The car's own icon in CarPlay (user 2026-12-03, as Android Auto's "BMW"): oemIconVisible, oemIconLabel and oemIcons
+ * (PNG data, its size, prerendered) in /info, the keys ChairPlay (GPL-3.0) sends, written here again. Pressing it, the
+ * iPhone sends requestUI (enhancedRequestCarUI is declared): nbt_knob does the car's action (/fs/ram3/nbt-aa-oem; MENU,
+ * or favourite 8 with "BMW to favourite 8"). The label: the package file carplay.oem-label, else "BMW". The picture,
+ * the first there is: carplay.oem-icon.png in the package (a PNG of at most 192 x 192 and 200 KB); the car's own logo
+ * (oem_icon_car: the NBT's iPod logo, read from the head unit at each start; no picture is shipped); a plain round
+ * one drawn here. Not car-tested. */
+#define OEM_DIR "/var/opt/hmi/data/rw/NbtAndroidAutoRT/"
+static unsigned png_crc(const unsigned char* p, unsigned n, unsigned c)
+{
+    static unsigned t[256];
+    static int made;
+    unsigned i, k;
+    if (!made) {
+        for (i = 0; i < 256; ++i) {
+            unsigned v = i;
+            for (k = 0; k < 8; ++k)
+                v = v & 1 ? 0xedb88320u ^ (v >> 1) : v >> 1;
+            t[i] = v;
+        }
+        made = 1;
+    }
+    for (i = 0; i < n; ++i)
+        c = t[(c ^ p[i]) & 0xff] ^ (c >> 8);
+    return c;
+}
+
+static unsigned png_chunk(unsigned char* o, unsigned at, const char* type, const unsigned char* d, unsigned n)
+{
+    put32(o + at, n);
+    memcpy(o + at + 4, type, 4);
+    if (n)
+        memcpy(o + at + 8, d, n);
+    put32(o + at + 8 + n, png_crc(o + at + 4, n + 4, 0xffffffffu) ^ 0xffffffffu);
+    return at + 12 + n;
+}
+
+/* a square RGBA picture (size x size, rows of 4 * size bytes) as a PNG, the image data as one stored deflate block
+ * (size <= 120: under 64 KB) */
+static unsigned char* png_rgba(unsigned size, const unsigned char* rgba, unsigned* out_n)
+{
+    const unsigned row = 1 + 4 * size, raw_n = row * size;
+    unsigned char* raw = (unsigned char*)calloc(1, raw_n);
+    unsigned char* z = (unsigned char*)malloc(raw_n + 11);
+    unsigned char* o = (unsigned char*)malloc(raw_n + 128);
+    unsigned char ihdr[13];
+    unsigned y, a = 1, b = 0, i, at;
+    if (!raw || !z || !o || raw_n > 65535) {
+        free(raw);
+        free(z);
+        free(o);
+        return 0;
+    }
+    for (y = 0; y < size; ++y)   /* filter byte 0, then the row */
+        memcpy(raw + y * row + 1, rgba + y * 4 * size, 4 * size);
+    z[0] = 0x78;
+    z[1] = 0x01;
+    z[2] = 1;   /* the final block, stored */
+    z[3] = (unsigned char)raw_n;
+    z[4] = (unsigned char)(raw_n >> 8);
+    z[5] = (unsigned char)~raw_n;
+    z[6] = (unsigned char)(~raw_n >> 8);
+    memcpy(z + 7, raw, raw_n);
+    for (i = 0; i < raw_n; ++i) {
+        a = (a + raw[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    put32(z + 7 + raw_n, (b << 16) | a);
+    memcpy(o, "\x89PNG\r\n\x1a\n", 8);
+    put32(ihdr, size);
+    put32(ihdr + 4, size);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    ihdr[10] = ihdr[11] = ihdr[12] = 0;
+    at = png_chunk(o, 8, "IHDR", ihdr, 13);
+    at = png_chunk(o, at, "IDAT", z, raw_n + 11);
+    at = png_chunk(o, at, "IEND", 0, 0);
+    free(raw);
+    free(z);
+    *out_n = at;
+    return o;
+}
+
+/* a plain round icon */
+static unsigned char* oem_icon_drawn(unsigned size, unsigned* out_n)
+{
+    unsigned char* px = (unsigned char*)malloc(4 * size * size);
+    unsigned char* png;
+    unsigned x, y;
+    const double c = (size - 1) / 2.0, r = size / 2.0 - 1;
+    if (!px)
+        return 0;
+    for (y = 0; y < size; ++y)
+        for (x = 0; x < size; ++x) {
+            unsigned char* p = px + 4 * (y * size + x);
+            const double d = sqrt((x - c) * (x - c) + (y - c) * (y - c));
+            double cover = r + 0.5 - d;   /* antialiased edge */
+            const int ring = d > r - 5;
+            cover = cover < 0 ? 0 : cover > 1 ? 1 : cover;
+            p[0] = p[1] = p[2] = (unsigned char)(ring ? 200 : 32);
+            p[3] = (unsigned char)(255 * cover);
+        }
+    png = png_rgba(size, px, out_n);
+    free(px);
+    return png;
+}
+
+/* The car's own logo: the NBT keeps the logo it shows on an iPod in /opt/mm/data/ipodlogo (car 2026-12-03):
+ * [width u16][height u16][row bytes u32], little endian, then RGB565 (little endian) rows; bmw_310_168.logo holds a
+ * 206 x 168 picture, the round logo on a light grey ground. Its round logo is found by its dark outer ring (the
+ * bounding box of the dark pixels), cut out as a circle (outside it transparent, the edge smoothed) and scaled to
+ * size x size, 4 x 4 samples per pixel. 0 when there is no such file or no dark ring in it. */
+static unsigned char* oem_icon_car(unsigned size, unsigned* out_n)
+{
+    static const char* const files[] = {"/fs/sda0/opt/mm/data/ipodlogo/bmw_310_168.logo",
+                                        "/fs/sda0/opt/mm/data/ipodlogo/bmw_166_76.logo"};
+    unsigned char* f = (unsigned char*)malloc(160 * 1024);
+    unsigned char *px = 0, *png = 0;
+    unsigned k, w = 0, h = 0, stride = 0, x, y;
+    int n = -1, x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
+    if (!f)
+        return 0;
+    for (k = 0; k < sizeof(files) / sizeof(files[0]); ++k) {
+        n = file_read(files[k], f, 160 * 1024);
+        if (n < 8)
+            continue;
+        w = get16le(f);
+        h = get16le(f + 2);
+        stride = get32le(f + 4);
+        if (w >= 32 && h >= 32 && w <= 1024 && stride >= 2 * w && (unsigned)n >= 8 + stride * h)
+            break;
+        n = -1;
+    }
+    if (n < 0) {
+        free(f);
+        return 0;
+    }
+#define LOGO_PX(xx, yy) get16le(f + 8 + (yy) * stride + 2 * (xx))
+    for (y = 0; y < h; ++y)   /* the dark outer ring's bounding box */
+        for (x = 0; x < w; ++x) {
+            const unsigned v = LOGO_PX(x, y);
+            const unsigned luma = ((v >> 11) * 8 * 3 + ((v >> 5) & 63) * 4 * 6 + (v & 31) * 8) / 10;
+            if (luma < 48) {
+                if ((int)x < x0)
+                    x0 = (int)x;
+                if ((int)x > x1)
+                    x1 = (int)x;
+                if ((int)y < y0)
+                    y0 = (int)y;
+                if ((int)y > y1)
+                    y1 = (int)y;
+            }
+        }
+    if (x1 - x0 < 24 || y1 - y0 < 24 || !(px = (unsigned char*)malloc(4 * size * size))) {
+        say("airplay: the car's logo %s: no round logo found in it", files[k]);
+        free(f);
+        return 0;
+    }
+    {
+        const double cx = (x0 + x1 + 1) / 2.0, cy = (y0 + y1 + 1) / 2.0;
+        const double r = ((x1 - x0 + 1) > (y1 - y0 + 1) ? (x1 - x0 + 1) : (y1 - y0 + 1)) / 2.0;
+        const double scale = 2 * r / size;   /* source pixels per icon pixel */
+        for (y = 0; y < size; ++y)
+            for (x = 0; x < size; ++x) {
+                unsigned sr = 0, sg = 0, sb = 0, in = 0, i, j;
+                unsigned char* p = px + 4 * (y * size + x);
+                for (j = 0; j < 4; ++j)
+                    for (i = 0; i < 4; ++i) {
+                        const double sx = cx - r + (x + (i + 0.5) / 4) * scale;
+                        const double sy = cy - r + (y + (j + 0.5) / 4) * scale;
+                        int ix = (int)sx, iy = (int)sy;
+                        unsigned v;
+                        if ((sx - cx) * (sx - cx) + (sy - cy) * (sy - cy) > r * r)
+                            continue;   /* outside the circle: transparent */
+                        ix = ix < 0 ? 0 : ix >= (int)w ? (int)w - 1 : ix;
+                        iy = iy < 0 ? 0 : iy >= (int)h ? (int)h - 1 : iy;
+                        v = LOGO_PX(ix, iy);
+                        sr += (v >> 11) * 255 / 31;
+                        sg += ((v >> 5) & 63) * 255 / 63;
+                        sb += (v & 31) * 255 / 31;
+                        ++in;
+                    }
+                p[0] = (unsigned char)(in ? sr / in : 0);
+                p[1] = (unsigned char)(in ? sg / in : 0);
+                p[2] = (unsigned char)(in ? sb / in : 0);
+                p[3] = (unsigned char)(in * 255 / 16);
+            }
+        say("airplay: the car's logo from %s (%ux%u, its circle %.0f px across at %.0f,%.0f) as a %ux%u icon",
+            files[k], w, h, 2 * r, cx, cy, size, size);
+    }
+#undef LOGO_PX
+    png = png_rgba(size, px, out_n);
+    free(px);
+    free(f);
+    return png;
+}
+
+static void oem_icon(struct bp* d)
+{
+    static unsigned char* png;
+    static unsigned png_n, w, h;
+    char label[64] = "BMW";
+    struct bp *icons, *icon;
+    int n = file_read(OEM_DIR "carplay.oem-label", label, sizeof(label) - 1);
+    if (n > 0) {
+        label[n] = 0;
+        label[strcspn(label, "\r\n")] = 0;
+        if (!label[0])
+            strcpy(label, "BMW");
+    } else
+        strcpy(label, "BMW");
+    if (!png) {
+        unsigned char* f = (unsigned char*)malloc(200 * 1024);
+        n = f ? file_read(OEM_DIR "carplay.oem-icon.png", f, 200 * 1024) : -1;
+        if (n > 24 && !memcmp(f, "\x89PNG", 4) && !memcmp(f + 12, "IHDR", 4) && get32(f + 16) >= 16 &&
+            get32(f + 16) <= 192 && get32(f + 20) >= 16 && get32(f + 20) <= 192) {
+            png = f;
+            png_n = (unsigned)n;
+            w = get32(f + 16);
+            h = get32(f + 20);
+            say("airplay: /info the car's icon from carplay.oem-icon.png (%ux%u, %u bytes)", w, h, png_n);
+        } else {
+            if (n > 0)
+                say("airplay: carplay.oem-icon.png is no PNG of 16..192 px: the car's logo instead");
+            free(f);
+            png = oem_icon_car(120, &png_n);
+            if (!png)
+                png = oem_icon_drawn(120, &png_n);
+            w = h = 120;
+        }
+    }
+    if (!png)
+        return;
+    bp_set(d, "oemIconVisible", bp_bool(1));
+    bp_set(d, "oemIconLabel", bp_str(label));
+    icons = bp_set(d, "oemIcons", bp_array());
+    icon = bp_add(icons, bp_dict());
+    bp_set(icon, "imageData", bp_data(png, png_n));
+    bp_set(icon, "widthPixels", bp_int(w));
+    bp_set(icon, "heightPixels", bp_int(h));
+    bp_set(icon, "prerendered", bp_bool(1));
+    say("airplay: /info the car's icon \"%s\"", label);
+}
 
 static struct bp* info_plist(void)
 {
@@ -500,8 +770,14 @@ static struct bp* info_plist(void)
     struct bp *modes, *list, *disp, *area, *safe;
     const int w = g_opt.wireless;
     const unsigned long long mic = !g_opt.mic ? 0 : w ? F_W_MIC : F_MIC;
-    const unsigned long long assistant = w ? F_W_ASSISTANT : F_ASSISTANT, navigation = w ? F_W_NAVIGATION : F_NAVIGATION,
-                             phone = w ? F_W_PHONE : F_PHONE;
+    const unsigned long long assistant = w ? F_W_ASSISTANT : F_ASSISTANT, navigation = w ? F_W_NAVIGATION : F_NAVIGATION;
+    /* "Maintain Bluetooth" unticked (wired): telephony and its microphone only at the car's NAD rate, 8 kHz mono (16 kHz
+     * with nad-16k), so the voice needs no resampling on its way to and from natp (2026-12-03, not car-tested; as the
+     * knowledge base shared with us). Ticked: 8 / 16 / 24 kHz as before. Wireless keeps its Opus formats. */
+    const int nad = !w && tel_mode();
+    const unsigned long long nad_fmt = tel_nad_rate() == 16000 ? F_16K_MONO : F_8K_MONO;
+    const unsigned long long phone = w ? F_W_PHONE : nad ? nad_fmt : F_PHONE;
+    const unsigned long long phone_mic = !g_opt.mic ? 0 : nad ? nad_fmt : mic;
     bp_set(d, "sourceVersion", bp_str(SOURCE_VERSION));
     bp_set(d, "features", bp_uint(FEATURES));
     bp_set(d, "statusFlags", bp_int(4));
@@ -510,8 +786,28 @@ static struct bp* info_plist(void)
     bp_set(d, "deviceID", bp_str(DEVICE_ID));
     list = bp_set(d, "bluetoothIDs", bp_array());
     bp_add(list, bp_str(BT_ID));
+    {   /* "Maintain Bluetooth" unticked: the car's own Bluetooth address too (nbt_knob reads it from 204C into
+         * /fs/ram3/nbt-bt-own-addr), after ours, so the iPhone takes the car's Bluetooth for this CarPlay car and
+         * leaves it while CarPlay runs, as with a car that has CarPlay built in (car 2026-12-03: the iPhone stayed
+         * connected to it; only the bridge board's address was listed). CAR-INPUT(bt-own-id): whether the iPhone then
+         * leaves it, and whether wireless CarPlay still finds the bridge board afterwards. The package file
+         * carplay.no-car-btid leaves it out. 2026-12-03, not car-tested. */
+        char own[24];
+        const int use = tel_mode() && access("/var/opt/hmi/data/rw/NbtAndroidAutoRT/carplay.no-car-btid", F_OK) != 0;
+        int n = use ? file_read("/fs/ram3/nbt-bt-own-addr", own, sizeof(own) - 1) : 0;
+        if (use && n < 17)   /* not read yet this boot (car 2026-12-03: /info can come first): the one kept before */
+            n = file_read("/var/opt/hmi/data/rw/NbtAndroidAutoRT/bt-own-addr", own, sizeof(own) - 1);
+        if (n >= 17) {
+            own[17] = 0;
+            if (strcmp(own, BT_ID)) {
+                bp_add(list, bp_str(own));
+                say("airplay: /info bluetoothIDs: %s and the car's own %s (Maintain Bluetooth off)", BT_ID, own);
+            }
+        } else if (tel_mode())
+            say("airplay: /info bluetoothIDs: %s only (the car's own address not read yet)", BT_ID);
+    }
     bp_set(d, "name", bp_str("BMW NBT"));
-    bp_set(d, "rightHandDrive", bp_bool(0));
+    bp_set(d, "rightHandDrive", bp_bool(g_opt.right_hand_drive));   /* the dock on the driver's side (2026-12-03) */
     bp_set(d, "keepAliveLowPower", bp_bool(0));
     bp_set(d, "keepAliveSendStatsAsBody", bp_bool(0));
     modes = bp_set(d, "modes", bp_dict());
@@ -540,7 +836,7 @@ static struct bp* info_plist(void)
         format(list, 100, "default", assistant, mic);
         format(list, 100, "alert", navigation, 0);
         format(list, 100, "media", F_MEDIA, 0);
-        format(list, 100, "telephony", phone, mic);
+        format(list, 100, "telephony", phone, phone_mic);
         format(list, 100, "speechRecognition", assistant, mic);
         format(list, 101, "default", navigation, 0);
         if (w)
@@ -574,18 +870,24 @@ static struct bp* info_plist(void)
     bp_set(area, "viewAreaTransitionControl", bp_int(0));
     bp_set(area, "viewAreaStatusBarEdge", bp_int(0));
     bp_set(area, "viewAreaSupportsFocusTransfer", bp_bool(0));
-    safe = bp_set(area, "safeArea", bp_dict());
-    bp_set(safe, "widthPixels", bp_int(g_opt.width));
-    bp_set(safe, "heightPixels", bp_int(g_opt.height));
-    bp_set(safe, "originXPixels", bp_int(0));
-    bp_set(safe, "originYPixels", bp_int(0));
-    bp_set(safe, "drawUIOutsideSafeArea", bp_bool(1));
+    if (g_opt.rounded) {   /* rounded corners: the full-screen safe area, as before */
+        safe = bp_set(area, "safeArea", bp_dict());
+        bp_set(safe, "widthPixels", bp_int(g_opt.width));
+        bp_set(safe, "heightPixels", bp_int(g_opt.height));
+        bp_set(safe, "originXPixels", bp_int(0));
+        bp_set(safe, "originYPixels", bp_int(0));
+        bp_set(safe, "drawUIOutsideSafeArea", bp_bool(1));
+    }
     bp_set(disp, "initialViewArea", bp_int(0));
     bp_set(disp, "adjacentViewAreas", bp_array());
+    if (!g_opt.rounded)   /* square corners: the screen masks its own (see above) */
+        bp_set(disp, "cornerMasks", bp_bool(1));
+    say("airplay: /info corners: %s", g_opt.rounded ? "rounded (Prefer rounded corners)" : "square (cornerMasks)");
     list = bp_set(d, "hidDevices", bp_array());
     bp_add(list, hid_device(HID_KNOB, "BMW iDrive Controller", KNOB_DESCRIPTOR, sizeof(KNOB_DESCRIPTOR)));
     bp_add(list, hid_device(HID_MEDIA, "BMW Media Keys", MEDIA_DESCRIPTOR, sizeof(MEDIA_DESCRIPTOR)));
     bp_add(list, hid_device(HID_PHONE, "BMW Telephony", PHONE_DESCRIPTOR, sizeof(PHONE_DESCRIPTOR)));
+    oem_icon(d);
     return d;
 }
 
@@ -767,6 +1069,9 @@ static void pair_verify(struct session* s, const struct request* q, struct respo
         s->c.n_read = s->c.n_write = 0;
         s->have_shared = 1;
         s->encrypt_next = 1;   /* after this answer */
+        pthread_mutex_lock(&g_m);
+        g_cur = s;             /* the current session from now on (see g_cur) */
+        pthread_mutex_unlock(&g_m);
         tlv_byte(out, &at, T_STATE, 4);
         say("airplay: pair-verify done: iPhone %s, control connection encrypted from now on", id);
     } else {
@@ -987,6 +1292,18 @@ void airplay_key_frame(void)
     send_simple("forceKeyFrame", 0);
 }
 
+/* the iPhone is asked to show one of its CarPlay apps: requestUI with the app's URL ("mobilephone:" for Phone; none:
+ * CarPlay's home). The name and its "url" parameter are those of Apple's CarPlay accessory interface as remembered,
+ * not in this repository or the knowledge base shared with us (there only the iPhone's requestUI to the car, when the
+ * driver chooses the car's icon): CAR-INPUT(tel-key-url). 2026-12-03, not car-tested. */
+void airplay_request_ui(const char* url)
+{
+    struct bp* p = bp_dict();
+    if (url && *url)
+        bp_set(p, "url", bp_str(url));
+    send_simple("requestUI", p);
+}
+
 int airplay_connected(void)
 {
     int r;
@@ -1029,7 +1346,8 @@ static struct {
     unsigned char raw[1 << 16], plain[1 << 17], q[1 << 17];
     unsigned rawn, plainn, qn;
     pthread_t t;
-} g_tun = {.m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER, .listen_s = -1, .s = -1};
+    int c_made;   /* c is made (on CLOCK_MONOTONIC) by the first tunnel_open, before anything waits on it */
+} g_tun = {.m = PTHREAD_MUTEX_INITIALIZER, .listen_s = -1, .s = -1};
 
 static int tunnel_write(void* ctx, const unsigned char* b, unsigned n)
 {
@@ -1046,13 +1364,7 @@ static int tunnel_read(void* ctx, unsigned char* b, unsigned n, unsigned ms)
     struct timespec t;
     int r;
     (void)ctx;
-    clock_gettime(CLOCK_REALTIME, &t);
-    t.tv_sec += ms / 1000;
-    t.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (t.tv_nsec >= 1000000000L) {
-        t.tv_sec++;
-        t.tv_nsec -= 1000000000L;
-    }
+    deadline_mono(&t, ms);   /* g_tun.c waits on CLOCK_MONOTONIC (tunnel_open) */
     pthread_mutex_lock(&g_tun.m);
     while (!g_tun.qn && !g_tun.ended && !g_stop)
         if (pthread_cond_timedwait(&g_tun.c, &g_tun.m, &t))
@@ -1169,6 +1481,10 @@ static int tunnel_open(const struct session* s, unsigned long long seed, unsigne
 {
     char salt[64];
     tunnel_close();
+    if (!g_tun.c_made) {
+        cond_init_mono(&g_tun.c);
+        g_tun.c_made = 1;
+    }
     g_tun.listen_s = net_tcp_listen(0, port);
     if (g_tun.listen_s < 0)
         return -1;
@@ -1192,14 +1508,26 @@ static int tunnel_open(const struct session* s, unsigned long long seed, unsigne
 static pthread_mutex_t g_clock = PTHREAD_MUTEX_INITIALIZER;
 static long long g_offset_ns;   /* the iPhone's clock minus ours */
 static int g_synced;
+static long long g_wall_ns;     /* the wall clock minus CLOCK_MONOTONIC, taken once */
+static int g_wall_taken;
 
+/* Our NTP time (timing answers, /feedback): CLOCK_MONOTONIC (2026-12-03; before, CLOCK_REALTIME: the car sets its wall
+ * clock while running, and a jump shifted every timestamp until the offset caught up), started at the wall clock's
+ * value the first time it is read, so it still reads as an NTP date and runs on without a jump. As the GPL fork of
+ * this code ("Modified by OrpheeGT") did. Not car-tested. */
 static unsigned long long ntp_now(void)
 {
     struct timespec t;
     long long ns;
-    clock_gettime(CLOCK_REALTIME, &t);
+    clock_gettime(CLOCK_MONOTONIC, &t);
     pthread_mutex_lock(&g_clock);
-    ns = (long long)t.tv_sec * 1000000000LL + t.tv_nsec + g_offset_ns;
+    if (!g_wall_taken) {
+        struct timespec w;
+        clock_gettime(CLOCK_REALTIME, &w);
+        g_wall_ns = ((long long)w.tv_sec - t.tv_sec) * 1000000000LL + (w.tv_nsec - t.tv_nsec);
+        g_wall_taken = 1;
+    }
+    ns = (long long)t.tv_sec * 1000000000LL + t.tv_nsec + g_wall_ns + g_offset_ns;
     pthread_mutex_unlock(&g_clock);
     {
         const unsigned long long sec = (unsigned long long)(ns / 1000000000LL) + 2208988800ULL;
@@ -1307,6 +1635,15 @@ static void* timing_tx(void* arg)
 
 /* ---- SETUP ---- */
 
+static int is_current(const struct session* s)
+{
+    int r;
+    pthread_mutex_lock(&g_m);
+    r = g_cur == s;
+    pthread_mutex_unlock(&g_m);
+    return r;
+}
+
 static void stream_key(const struct session* s, unsigned long long connection, const char* label, unsigned char key[32])
 {
     char salt[64];
@@ -1357,8 +1694,15 @@ static void setup_session(struct session* s, const struct bp* d, struct response
 
 static void setup_streams(struct session* s, const struct bp* list, struct response* a)
 {
-    struct bp *answer = bp_dict(), *streams = bp_set(answer, "streams", bp_array());
+    struct bp *answer, *streams;
     unsigned i;
+    if (!is_current(s)) {   /* an older session would close the current one's screen and sound */
+        say("airplay: SETUP of streams from a session that is not the current one: refused");
+        a->status = 403;
+        return;
+    }
+    answer = bp_dict();
+    streams = bp_set(answer, "streams", bp_array());
     for (i = 0; i < list->n; ++i) {
         const struct bp* st = list->items[i];
         const long long type = bp_num_or(st, "type", -1);
@@ -1439,6 +1783,10 @@ static void teardown(struct session* s, const struct bp* d)
 {
     const struct bp* list = bp_get(d, "streams");
     unsigned i;
+    if (!is_current(s)) {
+        say("airplay: TEARDOWN from a session that is not the current one: ignored");
+        return;
+    }
     if (!list || list->type != BP_ARRAY || !list->n) {
         say("airplay: TEARDOWN of everything");
         screen_close();
@@ -1498,6 +1846,11 @@ static void handle_command(struct session* s, const struct bp* body)
             snprintf(text, sizeof(text), "%s\n", id);
             flag_set("/fs/ram3/nbt-aa-bt-off", text);
         }
+    } else if (!strcmp(type, "requestUI")) {   /* the car's icon pressed (oem_icon): the car's action, nbt_knob */
+        const char* url = params ? bp_text(params, "url") : 0;
+        flag_set("/fs/ram3/nbt-aa-oem", "carplay\n");
+        say("airplay: the iPhone asks for the car's own screen (requestUI%s%s): the car's icon", url ? " " : "",
+            url ? url : "");
     } else if (!strcmp(type, "requestViewArea") && params) {
         struct bp* p = bp_dict();
         bp_set(p, "uuid", bp_str(MAIN_UUID));
@@ -1552,7 +1905,8 @@ static void handle(struct session* s, const struct request* q, struct response* 
     }
     if (strstr(q->path, "/info")) {
         struct bp* info = info_plist();
-        say("airplay: /info (%ux%u, %u fps)", g_opt.width, g_opt.height, g_opt.fps);
+        say("airplay: /info (%ux%u, %u fps, %s-hand drive)", g_opt.width, g_opt.height, g_opt.fps,
+            g_opt.right_hand_drive ? "right" : "left");
         plist_answer(a, info);
         return;
     }
@@ -1600,14 +1954,18 @@ static int send_answer(struct session* s, const struct request* q, struct respon
 
 static void session_end(struct session* s)
 {
+    int current;
     s->closing = 1;
     pthread_mutex_lock(&g_m);
-    if (g_cur == s)
+    current = g_cur == s;
+    if (current)
         g_cur = 0;
     pthread_mutex_unlock(&g_m);
-    mic_stop();
-    screen_close();
-    audio_stream_close(-1);
+    if (current) {   /* only the session they belong to ends them (see g_cur) */
+        mic_stop();
+        screen_close();
+        audio_stream_close(-1);
+    }
     if (s->tunnel)
         tunnel_close();
     if (s->ev_thread_on)
@@ -1633,8 +1991,7 @@ static void* session_thread(void* arg)
     char peer[80];
     say("airplay: connection from %s", net_text(&s->peer, peer, sizeof(peer)));
     pthread_mutex_lock(&g_m);
-    g_cur = s;
-    ++g_sessions;
+    ++g_sessions;   /* g_cur: at pair-verify */
     pthread_mutex_unlock(&g_m);
     while (!g_stop) {
         struct request q;
@@ -1665,8 +2022,8 @@ static void* session_thread(void* arg)
                 break;
             if (s->mic_pending) {   /* after the SETUP answer, as xcertplay */
                 s->mic_pending = 0;
-                mic_start(&s->mic_to, s->mic_key, s->mic_codec, s->mic_rate, s->mic_channels, 100, s->mic_frames,
-                          s->mic_call);
+                mic_start(&s->mic_to, s->mic_key, s->mic_codec, s->mic_rate, s->mic_channels, MIC_PAYLOAD_TYPE,
+                          s->mic_frames, s->mic_call);
             }
             memmove(plain, plain + used, pn - (unsigned)used);
             pn -= (unsigned)used;
@@ -1677,6 +2034,9 @@ static void* session_thread(void* arg)
         }
     }
     session_end(s);
+    /* the secrets (SRP, K, the shared secret, the control / event / microphone keys) are wiped before the memory goes
+     * back (2026-12-03, as the GPL fork of this code did); the buffers after them are not */
+    mbedtls_platform_zeroize(s, offsetof(struct session, raw));
     free(s);
     say("airplay: session over");
     return 0;
