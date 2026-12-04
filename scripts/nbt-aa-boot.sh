@@ -8,6 +8,14 @@ P=/var/opt/hmi/data/rw/NbtAndroidAutoRT
 R=/fs/ram3/nbt-aa-native
 LOG=/fs/ram3/nbt-aa-boot.log
 exec >> $LOG 2>&1
+# Older NBT software exposes MOST 4.2; keep this car-specific override through service restarts.
+if test -f $P/most-minor; then
+  MOST_MINOR=`sed 1q $P/most-minor`
+  case "$MOST_MINOR" in
+    ''|*[!0-9]*) ;;
+    *) export NBT_MOST_MINOR="$MOST_MINOR" ;;
+  esac
+fi
 echo "=== boot.sh `date`"
 # CarPlay calls in the car's call audio (docs/CARPLAY.md): at every boot the shim is linked as natp's liba2i_client.so
 # (process manager link, memory only) before the starter launches natp, which waits for the HMI. Guard: a2i-shim.trying

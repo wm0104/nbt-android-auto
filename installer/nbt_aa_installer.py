@@ -542,6 +542,9 @@ def run_gui(args):
         log('安装包：%s（%d 个文件）' % (manifest.get('version', '?'), len(manifest['files'])))
         if manifest.get('localization', {}).get('native_ui') == 'upstream':
             log('已汉化安装器和车机菜单；行程、音量浮窗及仪表电话列表沿用上游显示语言。')
+        most_minor = manifest.get('localization', {}).get('most_minor')
+        if most_minor is not None:
+            log('车机控制接口兼容配置：MOST 4.%d。' % most_minor)
     except Exception as exc:
         log('%s：安装文件：%s' % (tr('error'), exc))
     if paramiko is None:

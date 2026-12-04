@@ -21,10 +21,42 @@ ASSET = 'NBT-AndroidAuto-Installer-2026.12.04.13-fbab094a-python.zip'
 SHA256 = 'd25171c150a243c0010d5d64fbc0099bc6a525c4e05eaf7d1485c4611f560d69'
 
 
+def verify_layout(original, translated):
+    """Allow independent text models while preserving every functional binding."""
+    old_ids = {node.get('id') for node in original.iter() if node.get('id') and node.tag != 'property'}
+    ids = [node.get('id') for node in translated.iter() if node.get('id') and node.tag != 'property']
+    if len(ids) != len(set(ids)):
+        raise SystemExit('Duplicate HMI resource ID')
+    models = translated.find('pluginApp/models')
+    added = {node.get('id'): node for node in models if node.get('id') not in old_ids}
+    for model in added.values():
+        if model.tag != 'textIdModel' or set(model.attrib) != {'id', 'textId', 'preinst'} or model.get('preinst') != 'false':
+            raise SystemExit('Only static text resource models may be added to the published plugin')
+    old_nodes = {node.get('id'): node for node in original.iter() if node.get('id')}
+    used = set()
+    for node in translated.iter('checkbox'):
+        model = node.get('textModel')
+        if model in added:
+            if old_nodes[node.get('id')].get('textModel'):
+                raise SystemExit('Existing dynamic text binding changed')
+            used.add(model)
+            node.attrib.pop('textModel')
+    if used != set(added):
+        raise SystemExit('Added text models must label existing checkboxes')
+    for model in added.values():
+        models.remove(model)
+    for layout in (original, translated):
+        for node in layout.iter():
+            node.attrib.pop('text', None)
+    if ET.tostring(original) != ET.tostring(translated):
+        raise SystemExit('Chinese layout models/actions differ from the published native plugin')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, help='downloaded upstream Python installer ZIP')
-    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus')
+    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2')
+    parser.add_argument('--most-minor', type=int, choices=(2, 4), help='verified MOST interface minor version for this car')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='nbt-zh-') as folder:
         temp = Path(folder)
@@ -59,11 +91,7 @@ def main():
         subprocess.run([sys.executable, str(ROOT / 'src/idrive/make_aa_entry_resources.py'), str(resources)], check=True)
         original_layout = ET.parse(payload / 'plugin/NbtAndroidAuto.xml').getroot()
         translated_layout = ET.parse(resources / 'NbtAndroidAuto.xml').getroot()
-        for layout in (original_layout, translated_layout):
-            for node in layout.iter():
-                node.attrib.pop('text', None)
-        if ET.tostring(original_layout) != ET.tostring(translated_layout):
-            raise SystemExit('Chinese layout models/actions differ from the published native plugin')
+        verify_layout(original_layout, translated_layout)
         resource_names = ('NbtAndroidAuto.xml', 'NbtAndroidAuto.manifest',
                           'NbtAndroidAuto_ALL_Texts.zip', 'NbtAndroidAuto_ALL_Images.zip')
         changed = []
@@ -72,12 +100,22 @@ def main():
             # The HMI layout, language database, image database and descriptor are independent resources.
             if relative.parent == Path('plugin') and relative.name in resource_names:
                 data = (resources / relative.name).read_bytes()
-                target = payload / relative
-                if target.read_bytes() != data:
-                    target.write_bytes(data)
-                    changed.append(entry['source'])
-                entry['size'] = len(data)
-                entry['sha256'] = hashlib.sha256(data).hexdigest()
+            elif entry['source'] == 'rt/boot.sh':
+                data = (ROOT / 'scripts/nbt-aa-boot.sh').read_bytes().replace(b'\r\n', b'\n')
+            else:
+                continue
+            target = payload / relative
+            if target.read_bytes() != data:
+                target.write_bytes(data)
+                changed.append(entry['source'])
+            entry['size'] = len(data)
+            entry['sha256'] = hashlib.sha256(data).hexdigest()
+        if args.most_minor is not None:
+            data = ('%d\n' % args.most_minor).encode('ascii')
+            (payload / 'rt/most-minor').write_bytes(data)
+            boot = next(e for e in manifest['files'] if e['source'] == 'rt/boot.sh')
+            manifest['files'].append({'source': 'rt/most-minor', 'target': boot['target'].rsplit('/', 1)[0] + '/most-minor',
+                                      'mode': '644', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
         manifest['version'] = args.version
         manifest['localization'] = {
             'language': 'zh-CN',
@@ -85,6 +123,7 @@ def main():
             'upstream_archive_sha256': SHA256,
             'native_ui': 'upstream',
             'changed_resources': changed,
+            'most_minor': args.most_minor,
         }
         (payload / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         for name in ('nbt_aa_installer.py', 'requirements.txt', 'README.md'):
@@ -94,6 +133,8 @@ def main():
                          '基础版本为 valinet 的 ' + TAG + '。安装器和车机插件菜单、设置、连接状态已汉化。\n'
                          '行程和音量浮窗、仪表电话列表沿用上游程序的显示语言。这些程序的中文源码已补齐，'
                          '完整汉化需要使用 QNX 工具链重新编译。\n')
+            if args.most_minor is not None:
+                readme.write('此修复包包含 MOST 4.%d 兼容配置，适用于已确认使用该接口版本的车机。\n' % args.most_minor)
         for name in ('LICENSE', 'LICENSE-GPL-3.0.txt', 'LICENSE-Noto.txt', 'NOTICE.md'):
             license_path = payload / 'licenses' / name
             license_path.parent.mkdir(exist_ok=True)

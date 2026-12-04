@@ -82,6 +82,23 @@ CHINESE = {
     68: 'CarPlay 设置',
     69: 'Android Auto 设置',
     79: 'CarPlay / Android Auto 设置',
+    80: '自动连接',
+    81: '长按返回键显示投屏',
+    82: '显示信息浮窗',
+    83: '全屏显示 *',
+    84: '使用软件解码 *',
+    85: '限制为 30 帧 *',
+    86: '显示帧率',
+    87: '显示音量变化',
+    88: '使用大号信息浮窗',
+    89: '切换信息浮窗位置',
+    90: '优先使用圆角画面',
+    91: '保持原车蓝牙连接 *',
+    92: '关闭蓝牙时 TEL 键打开 CarPlay 电话',
+    93: '优先显示电话收藏列表',
+    94: '投屏内 BMW 图标触发收藏键 8',
+    95: '断开后恢复原音源',
+    96: '调试交互（隐藏投屏）',
 }
 # The status lines once more for the full-screen page (state 13, iDrive's TerminalUI type; user 2026-12-04): there an
 # element of iDrive's covers the line's start, so these copies start with HOLD_PAD spaces. Ids HOLD_FIRST.. in the
