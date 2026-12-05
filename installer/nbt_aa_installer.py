@@ -545,6 +545,8 @@ def run_gui(args):
         most_minor = manifest.get('localization', {}).get('most_minor')
         if most_minor is not None:
             log('车机控制接口兼容配置：MOST 4.%d。' % most_minor)
+        if manifest.get('localization', {}).get('audio_profile') == 'legacy-b8':
+            log('旧版音频兼容配置：连接成功即选中手机音源，保持手机播放或暂停状态，拔线后恢复原车；方向盘与音量另行处理。')
     except Exception as exc:
         log('%s：安装文件：%s' % (tr('error'), exc))
     if paramiko is None:

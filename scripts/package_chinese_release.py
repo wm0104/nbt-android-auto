@@ -55,9 +55,13 @@ def verify_layout(original, translated):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, help='downloaded upstream Python installer ZIP')
-    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2')
+    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2-audio3')
     parser.add_argument('--most-minor', type=int, choices=(2, 4), help='verified MOST interface minor version for this car')
+    parser.add_argument('--audio-profile', choices=('upstream', 'legacy-b8'), default='upstream',
+                        help='legacy-b8 is the car-tested audio profile for this MOST 4.2 car')
     args = parser.parse_args()
+    if args.audio_profile == 'legacy-b8' and args.most_minor != 2:
+        parser.error('legacy-b8 is prepared only for the verified MOST 4.2 car; use --most-minor 2')
     with tempfile.TemporaryDirectory(prefix='nbt-zh-') as folder:
         temp = Path(folder)
         archive = args.archive or temp / ASSET
@@ -116,6 +120,16 @@ def main():
             boot = next(e for e in manifest['files'] if e['source'] == 'rt/boot.sh')
             manifest['files'].append({'source': 'rt/most-minor', 'target': boot['target'].rsplit('/', 1)[0] + '/most-minor',
                                       'mode': '644', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+        boot = next(e for e in manifest['files'] if e['source'] == 'rt/boot.sh')
+        runtime_target = boot['target'].rsplit('/', 1)[0]
+        additions = {
+            'audio-profile': ((args.audio_profile + '\n').encode('ascii'), '644'),
+            'audio-owner.sh': ((ROOT / 'scripts/nbt-aa-audio-owner.sh').read_bytes().replace(b'\r\n', b'\n'), '700'),
+        }
+        for name, (data, mode) in additions.items():
+            (payload / 'rt' / name).write_bytes(data)
+            manifest['files'].append({'source': 'rt/' + name, 'target': runtime_target + '/' + name,
+                                      'mode': mode, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
         manifest['version'] = args.version
         manifest['localization'] = {
             'language': 'zh-CN',
@@ -124,6 +138,8 @@ def main():
             'native_ui': 'upstream',
             'changed_resources': changed,
             'most_minor': args.most_minor,
+            'audio_profile': args.audio_profile,
+            'candidate': False,
         }
         (payload / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         for name in ('nbt_aa_installer.py', 'requirements.txt', 'README.md'):
@@ -135,6 +151,13 @@ def main():
                          '完整汉化需要使用 QNX 工具链重新编译。\n')
             if args.most_minor is not None:
                 readme.write('此修复包包含 MOST 4.%d 兼容配置，适用于已确认使用该接口版本的车机。\n' % args.most_minor)
+            if args.audio_profile == 'legacy-b8':
+                readme.write('\n## 旧版车机的音频修复\n\n'
+                             '保留中文及 MOST 4.2 修复，增加已经实车检查的 B8 音频兼容配置。\n'
+                             'CarPlay 连接成功即自动选中手机音源，手机播放或暂停状态保持不变，无需手动点击播放声音。\n'
+                             '返回原车菜单仍保持手机音源，拔线后释放并恢复原车音源。\n'
+                             '2026-12-05 已保存到车机，经整机重启及重新连接后由用户确认可用。\n'
+                             '方向盘控制和音量调节尚未完成修复，本配置不更改方向盘媒体键过滤。\n')
         for name in ('LICENSE', 'LICENSE-GPL-3.0.txt', 'LICENSE-Noto.txt', 'NOTICE.md'):
             license_path = payload / 'licenses' / name
             license_path.parent.mkdir(exist_ok=True)

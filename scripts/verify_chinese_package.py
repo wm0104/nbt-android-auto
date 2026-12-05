@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+import argparse
 
 from package_chinese_release import ROOT, TAG
 
@@ -17,6 +18,20 @@ def verify_manifest(manifest, read):
         data = read(entry['source'])
         assert len(data) == entry['size'], entry['source']
         assert hashlib.sha256(data).hexdigest() == entry['sha256'], entry['source']
+    profile = manifest['localization'].get('audio_profile')
+    if profile is not None:
+        assert read('rt/audio-profile') == (profile + '\n').encode('ascii')
+        owner = read('rt/audio-owner.sh')
+        assert owner.startswith(b'#!/bin/sh\n') and b'\r' not in owner
+        assert b'--environment' in read('rt/boot.sh') and b'--run' in read('rt/boot.sh')
+        if profile == 'legacy-b8':
+            assert manifest['localization']['most_minor'] == 2
+            assert manifest['localization']['candidate'] is False
+            assert b'NBT_AA_MEDIA_OUT=input_stereo_3' in owner
+            assert b'legacy_release' in owner
+            assert b'legacy_publish_selection' in owner
+            assert b'nbt-aa-listen' not in owner
+            assert b'NBT_WHEEL_AUX_ONLY=0' not in owner
     xml = ET.fromstring(read('plugin/NbtAndroidAuto.xml'))
     assert xml.find('pluginApp').get('applicationType') == 'OnlineServices'
     models = {node.get('id'): node for node in xml.iter('textIdModel')}
@@ -43,6 +58,9 @@ def verify_manifest(manifest, read):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--require-windows', action='store_true')
+    args = parser.parse_args()
     payload = ROOT / 'installer/payload'
     local_manifest = json.loads((payload / 'manifest.json').read_text(encoding='utf-8'))
     package = ROOT / 'release' / ('NBT-AndroidAuto-Installer-' + local_manifest['version'] + '-python.zip')
@@ -63,10 +81,12 @@ def main():
     assert installer.load_manifest()['version'] == manifest['version']
     print('Python installer, payload checksums, Unicode checkbox bindings and 93 text IDs verified.')
 
-    windows = list((ROOT / 'release').glob('*-zh-CN-menus-fix2.exe'))
-    if windows:
+    windows = ROOT / 'release' / ('NBT-AndroidAuto-Installer-' + manifest['version'] + '.exe')
+    if args.require_windows:
+        assert windows.is_file(), 'Windows EXE missing for ' + manifest['version']
+    if windows.is_file():
         from PyInstaller.archive.readers import CArchiveReader
-        reader = CArchiveReader(str(windows[0]))
+        reader = CArchiveReader(str(windows))
         names = {name.replace('\\', '/'): name for name in reader.toc}
         embedded = json.loads(reader.extract(names['payload/manifest.json']))
         assert embedded == manifest

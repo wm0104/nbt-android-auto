@@ -16,6 +16,12 @@ if test -f $P/most-minor; then
     *) export NBT_MOST_MINOR="$MOST_MINOR" ;;
   esac
 fi
+# An opt-in profile for the verified old NBT: B8 audio and steering-wheel keys.
+# Source only the environment setup here; the companion starts after the service.
+LEGACY_AUDIO=
+if test -f "$P/audio-owner.sh"; then
+  if . "$P/audio-owner.sh" --environment; then LEGACY_AUDIO=1; fi
+fi
 echo "=== boot.sh `date`"
 # CarPlay calls in the car's call audio (docs/CARPLAY.md): at every boot the shim is linked as natp's liba2i_client.so
 # (process manager link, memory only) before the starter launches natp, which waits for the HMI. Guard: a2i-shim.trying
@@ -132,6 +138,13 @@ echo "picture mode $MODE, dpi $DPI"
 cd $R
 NBT_VID_DPI=$DPI NBT_VID_INSETS=0,180,0,0 LD_LIBRARY_PATH=/opt/mm/lib:/opt/mm/lib/cinemo:/lib:/usr/lib ./native_service </dev/null >$R/native.log 2>&1 &
 echo "native_service started pid=$!"
+if test "$LEGACY_AUDIO" = 1; then
+  if cp "$P/audio-owner.sh" "$R/audio-owner.sh" && chmod 700 "$R/audio-owner.sh"; then
+    # Detach from the launching shell, including when boot.sh is run over SSH.
+    on -d -s sh "$R/audio-owner.sh" --run </dev/null >>"$R/audio-owner.log" 2>&1
+    echo "legacy audio companion started"
+  fi
+fi
 
 # Android Auto turn-by-turn in the instrument cluster (arrow, distance, street, road shield, lanes; nbt_cluster draws only
 # while the phone guides and yields to the iDrive navigation). Disable: touch $P/cluster-off
