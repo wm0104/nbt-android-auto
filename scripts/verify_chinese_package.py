@@ -10,6 +10,9 @@ import zipfile
 import argparse
 
 from package_chinese_release import ROOT, TAG
+import build_vol_watch
+import patch_carplay_dyn_gain
+import patch_legacy_wheel
 
 
 def verify_manifest(manifest, read):
@@ -31,7 +34,21 @@ def verify_manifest(manifest, read):
             assert b'legacy_release' in owner
             assert b'legacy_publish_selection' in owner
             assert b'nbt-aa-listen' not in owner
-            assert b'NBT_WHEEL_AUX_ONLY=0' not in owner
+            assert b'wheel-controls' in owner
+    if manifest['localization'].get('wheel_controls') == 'prev-first':
+        assert read('rt/wheel-controls') == b'prev-first\n'
+        assert hashlib.sha256(read('rt/nbt_knob')).hexdigest() == patch_legacy_wheel.PATCHED_SHA256
+    if manifest['localization'].get('display_profile') == 'connect':
+        assert read('rt/display-profile') == b'connect\n'
+        disp = read('rt/display-owner.sh')
+        assert disp.startswith(b'#!/bin/sh\n') and b'\r' not in disp
+        assert b'NBT_AA_FAVORITE=0' in read('rt/boot.sh')
+    if manifest['localization'].get('volume_profile') == 'legacy-b8-dyn':
+        assert hashlib.sha256(read('rt/nbt_carplay')).hexdigest() == patch_carplay_dyn_gain.PATCHED_SHA256
+        assert hashlib.sha256(read('rt/nbt_vol_watch')).hexdigest() == build_vol_watch.WATCH_SHA256
+        vol = read('rt/vol-owner.sh')
+        assert vol.startswith(b'#!/bin/sh\n') and b'\r' not in vol
+        assert b'vol-owner.sh' in read('rt/boot.sh')
     xml = ET.fromstring(read('plugin/NbtAndroidAuto.xml'))
     assert xml.find('pluginApp').get('applicationType') == 'OnlineServices'
     models = {node.get('id'): node for node in xml.iter('textIdModel')}

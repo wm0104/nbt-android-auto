@@ -22,6 +22,13 @@ LEGACY_AUDIO=
 if test -f "$P/audio-owner.sh"; then
   if . "$P/audio-owner.sh" --environment; then LEGACY_AUDIO=1; fi
 fi
+AUTO_DISPLAY=
+if test -f "$P/display-owner.sh" && test "$(cat "$P/display-profile" 2>/dev/null)" = connect; then
+  # Keep the native 40-second decoder guard/boot-ready marker, but let the
+  # connection companion request foreground on each real phone connection.
+  export NBT_AA_FAVORITE=0
+  AUTO_DISPLAY=1
+fi
 echo "=== boot.sh `date`"
 # CarPlay calls in the car's call audio (docs/CARPLAY.md): at every boot the shim is linked as natp's liba2i_client.so
 # (process manager link, memory only) before the starter launches natp, which waits for the HMI. Guard: a2i-shim.trying
@@ -143,6 +150,18 @@ if test "$LEGACY_AUDIO" = 1; then
     # Detach from the launching shell, including when boot.sh is run over SSH.
     on -d -s sh "$R/audio-owner.sh" --run </dev/null >>"$R/audio-owner.log" 2>&1
     echo "legacy audio companion started"
+  fi
+fi
+if test "$AUTO_DISPLAY" = 1; then
+  if cp "$P/display-owner.sh" "$R/display-owner.sh" && chmod 700 "$R/display-owner.sh"; then
+    on -d -s sh "$R/display-owner.sh" --run </dev/null >>"$R/display-owner.log" 2>&1
+    echo "automatic CarPlay display companion started"
+  fi
+fi
+if test "$LEGACY_AUDIO" = 1 && test -f "$P/vol-owner.sh" && test -f "$P/nbt_vol_watch" && test ! -e "$P/vol-owner.off"; then
+  if cp "$P/nbt_vol_watch" "$R/nbt_vol_watch" && chmod 700 "$R/nbt_vol_watch" && cp "$P/vol-owner.sh" "$R/vol-owner.sh" && chmod 700 "$R/vol-owner.sh"; then
+    on -d -s sh "$R/vol-owner.sh" --run </dev/null >>"$R/vol-owner.log" 2>&1
+    echo "legacy CarPlay volume companion started"
   fi
 fi
 

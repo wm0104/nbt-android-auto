@@ -15,6 +15,14 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import build_vol_watch
+import patch_carplay_dyn_gain
+import patch_legacy_wheel
+
 ROOT = Path(__file__).resolve().parents[1]
 TAG = 'v2026.12.04.13-fbab094a'
 ASSET = 'NBT-AndroidAuto-Installer-2026.12.04.13-fbab094a-python.zip'
@@ -55,13 +63,23 @@ def verify_layout(original, translated):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, help='downloaded upstream Python installer ZIP')
-    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2-audio3')
+    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2-audio3-wheel1-display1-wake1-vol1')
     parser.add_argument('--most-minor', type=int, choices=(2, 4), help='verified MOST interface minor version for this car')
     parser.add_argument('--audio-profile', choices=('upstream', 'legacy-b8'), default='upstream',
                         help='legacy-b8 is the car-tested audio profile for this MOST 4.2 car')
+    parser.add_argument('--wheel-controls', choices=('upstream', 'prev-first'), default='upstream',
+                        help='prev-first enables car-verified left=previous / right=next steering-wheel controls')
+    parser.add_argument('--display-profile', choices=('upstream', 'connect'), default='upstream',
+                        help='connect enables car-verified automatic CarPlay entry on USB connect and return on unplug')
+    parser.add_argument('--volume-profile', choices=('upstream', 'legacy-b8-dyn'), default='upstream',
+                        help='legacy-b8-dyn enables car-verified 30-step pure-USB CarPlay dynamic volume-to-zero')
     args = parser.parse_args()
     if args.audio_profile == 'legacy-b8' and args.most_minor != 2:
         parser.error('legacy-b8 is prepared only for the verified MOST 4.2 car; use --most-minor 2')
+    if args.wheel_controls == 'prev-first' and args.audio_profile != 'legacy-b8':
+        parser.error('wheel-controls=prev-first requires --audio-profile legacy-b8')
+    if args.volume_profile == 'legacy-b8-dyn' and args.audio_profile != 'legacy-b8':
+        parser.error('volume-profile=legacy-b8-dyn requires --audio-profile legacy-b8')
     with tempfile.TemporaryDirectory(prefix='nbt-zh-') as folder:
         temp = Path(folder)
         archive = args.archive or temp / ASSET
@@ -98,7 +116,9 @@ def main():
         verify_layout(original_layout, translated_layout)
         resource_names = ('NbtAndroidAuto.xml', 'NbtAndroidAuto.manifest',
                           'NbtAndroidAuto_ALL_Texts.zip', 'NbtAndroidAuto_ALL_Images.zip')
+        upstream_knob = (payload / 'rt/nbt_knob').read_bytes()
         changed = []
+        patched_programs = []
         for entry in manifest['files']:
             relative = Path(entry['source'])
             # The HMI layout, language database, image database and descriptor are independent resources.
@@ -106,6 +126,12 @@ def main():
                 data = (resources / relative.name).read_bytes()
             elif entry['source'] == 'rt/boot.sh':
                 data = (ROOT / 'scripts/nbt-aa-boot.sh').read_bytes().replace(b'\r\n', b'\n')
+            elif entry['source'] == 'rt/nbt_knob' and args.wheel_controls == 'prev-first':
+                data = patch_legacy_wheel.patch_knob(upstream_knob)
+                patched_programs.append('rt/nbt_knob')
+            elif entry['source'] == 'rt/nbt_carplay' and args.volume_profile == 'legacy-b8-dyn':
+                data = patch_carplay_dyn_gain.patch_carplay((payload / relative).read_bytes())
+                patched_programs.append('rt/nbt_carplay')
             else:
                 continue
             target = payload / relative
@@ -126,6 +152,15 @@ def main():
             'audio-profile': ((args.audio_profile + '\n').encode('ascii'), '644'),
             'audio-owner.sh': ((ROOT / 'scripts/nbt-aa-audio-owner.sh').read_bytes().replace(b'\r\n', b'\n'), '700'),
         }
+        if args.wheel_controls == 'prev-first':
+            additions['wheel-controls'] = (b'prev-first\n', '644')
+        if args.display_profile == 'connect':
+            additions['display-profile'] = (b'connect\n', '644')
+            additions['display-owner.sh'] = ((ROOT / 'scripts/nbt-aa-display-owner.sh').read_bytes().replace(b'\r\n', b'\n'), '700')
+        if args.volume_profile == 'legacy-b8-dyn':
+            additions['nbt_vol_watch'] = (build_vol_watch.build_vol_watch(upstream_knob), '700')
+            additions['vol-owner.sh'] = ((ROOT / 'scripts/nbt-aa-vol-owner.sh').read_bytes().replace(b'\r\n', b'\n'), '700')
+            patched_programs.append('rt/nbt_vol_watch')
         for name, (data, mode) in additions.items():
             (payload / 'rt' / name).write_bytes(data)
             manifest['files'].append({'source': 'rt/' + name, 'target': runtime_target + '/' + name,
@@ -137,8 +172,12 @@ def main():
             'upstream_archive_sha256': SHA256,
             'native_ui': 'upstream',
             'changed_resources': changed,
+            'patched_programs': patched_programs,
             'most_minor': args.most_minor,
             'audio_profile': args.audio_profile,
+            'wheel_controls': args.wheel_controls,
+            'display_profile': args.display_profile,
+            'volume_profile': args.volume_profile,
             'candidate': False,
         }
         (payload / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
@@ -152,12 +191,15 @@ def main():
             if args.most_minor is not None:
                 readme.write('此修复包包含 MOST 4.%d 兼容配置，适用于已确认使用该接口版本的车机。\n' % args.most_minor)
             if args.audio_profile == 'legacy-b8':
-                readme.write('\n## 旧版车机的音频修复\n\n'
-                             '保留中文及 MOST 4.2 修复，增加已经实车检查的 B8 音频兼容配置。\n'
-                             'CarPlay 连接成功即自动选中手机音源，手机播放或暂停状态保持不变，无需手动点击播放声音。\n'
-                             '返回原车菜单仍保持手机音源，拔线后释放并恢复原车音源。\n'
-                             '2026-12-05 已保存到车机，经整机重启及重新连接后由用户确认可用。\n'
-                             '方向盘控制和音量调节尚未完成修复，本配置不更改方向盘媒体键过滤。\n')
+                readme.write('\n## 旧版 NBT 车机全套兼容修复\n\n'
+                             '保留中文菜单与 MOST 4.2 修复，包含以下已实车持久化并整机重启验收的功能：\n'
+                             '- B8 自动音源与熄火唤醒恢复（audio3 / wake1）：插线自动选中 CarPlay 声音且不改播放状态，返回原车菜单仍保持手机音源，熄火再开自动重建 B8，拔线恢复原车。\n')
+                if args.wheel_controls == 'prev-first':
+                    readme.write('- 方向盘控制（wheel1）：左箭头上一首、右箭头下一首，滚轮选择并按下执行。\n')
+                if args.display_profile == 'connect':
+                    readme.write('- 插线自动进入 CarPlay（display1）：新连接自动切入一次，主动退回原车不抢回，拔线自动回原车。\n')
+                if args.volume_profile == 'legacy-b8-dyn':
+                    readme.write('- 纯 USB 动态音量降到 0 静音（vol1）：中控音量旋钮与方向盘加减支持 30 档柔和曲线平滑降到彻底静音，仅在连上 CarPlay（00b8）时生效，不影响任何原车音源。\n')
         for name in ('LICENSE', 'LICENSE-GPL-3.0.txt', 'LICENSE-Noto.txt', 'NOTICE.md'):
             license_path = payload / 'licenses' / name
             license_path.parent.mkdir(exist_ok=True)

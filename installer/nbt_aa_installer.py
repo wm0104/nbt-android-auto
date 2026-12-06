@@ -545,8 +545,16 @@ def run_gui(args):
         most_minor = manifest.get('localization', {}).get('most_minor')
         if most_minor is not None:
             log('车机控制接口兼容配置：MOST 4.%d。' % most_minor)
-        if manifest.get('localization', {}).get('audio_profile') == 'legacy-b8':
-            log('旧版音频兼容配置：连接成功即选中手机音源，保持手机播放或暂停状态，拔线后恢复原车；方向盘与音量另行处理。')
+        loc = manifest.get('localization', {})
+        if loc.get('audio_profile') == 'legacy-b8':
+            parts = ['B8 自动音源与熄火唤醒恢复']
+            if loc.get('wheel_controls') == 'prev-first':
+                parts.append('方向盘左右切歌/滚轮')
+            if loc.get('display_profile') == 'connect':
+                parts.append('插线自动进入 CarPlay')
+            if loc.get('volume_profile') == 'legacy-b8-dyn':
+                parts.append('CarPlay 30 档动态降到 0 静音（不影响原车音源）')
+            log('已包含实车验收兼容修复：' + '、'.join(parts) + '。')
     except Exception as exc:
         log('%s：安装文件：%s' % (tr('error'), exc))
     if paramiko is None:

@@ -250,6 +250,7 @@ void wheelKeyLine(unsigned key, int down, const char* what) {
 unsigned g_auxSource = 0xBB;
 int g_lastSource = -1;          // -1 unknown until the first status, -2 no main source (empty table)
 bool g_wheelAuxOnly = true;
+bool g_wheelPrevFirst = false;  // opt-in layout for the legacy car's left/right key adapter
 
 bool wheelAllowed(const char* what) {
     if (!g_wheelAuxOnly || g_lastSource < 0 || g_lastSource == (int)g_auxSource) return true;
@@ -2836,15 +2837,21 @@ bool trackList() {
 void mediaList(unsigned focus) {
     g_title = shownTitle();
     begin(kMedia, kombi::skipListInfo(), kMediaMs);
-    add(kombi::symbolRow(1, 2), "next");
+    add(kombi::symbolRow(g_wheelPrevFirst ? 2 : 1, g_wheelPrevFirst ? 1 : 2), g_wheelPrevFirst ? "prev" : "next");
     add(kombi::textRow(g_title, true), "playpause");
-    add(kombi::symbolRow(2, 1), "prev");
+    add(kombi::symbolRow(g_wheelPrevFirst ? 1 : 2, g_wheelPrevFirst ? 2 : 1), g_wheelPrevFirst ? "next" : "prev");
     g_cur.focus = focus;
 }
 void mediaKey(unsigned key, const char* what) {
     if (!key) return;
     wheelKeyLine(key, 1, what);
     wheelKeyLine(key, 0, what);
+    // The legacy wheel's arrows emit a turn followed by a push. Close after a
+    // skip so the opposite arrow starts from a fresh list, rather than pause.
+    if (g_wheelPrevFirst && (key == 87 || key == 88)) {
+        g_cur.focus = 2;
+        g_cur.until = 1;
+    }
 }
 
 // --- overlay menu ---
@@ -3179,6 +3186,7 @@ int main(int argc, char** argv) {
         g_auxPause = wheelKey("NBT_AUX_PAUSE", 1) != 0 && !trace;   // a --trace copy never sends keys
         g_auxResume = wheelKey("NBT_AUX_RESUME", 1) != 0;
         g_wheelAuxOnly = wheelKey("NBT_WHEEL_AUX_ONLY", 1) != 0;
+        g_wheelPrevFirst = getenv("NBT_WHEEL_LAYOUT") && !strcmp(getenv("NBT_WHEEL_LAYOUT"), "prev-first");
     g_listHoldMs = wheelKey("NBT_LIST_HOLD_S", 4) * 1000;
     }
     if (!trace && (!most.addRoute(0x20, 0x00, 0xC08, 0xC, &onVolume, NULL) || !most.addRoute(0x15, 0x0C, 0xC04, 0xC, &onMuteKey, NULL)))

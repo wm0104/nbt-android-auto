@@ -14,7 +14,10 @@ legacy_environment() {
   legacy_enabled || return 1
   export NBT_AA_MEDIA_OUT=input_stereo_3 NBT_AA_PROMPT_OUT=''
   export NBT_PROMPT_CONN=0 NBT_PLAY_AUX=0 NBT_AUX_SOURCE=b8
-  # Steering-wheel changes are a separate task; keep the native defaults.
+  # Only the matching opt-in input patch uses the legacy wheel layout.
+  if test "$(cat "$P/wheel-controls" 2>/dev/null)" = prev-first; then
+    export NBT_WHEEL_AUX_ONLY=0 NBT_WHEEL_LAYOUT=prev-first
+  fi
 }
 
 legacy_command() {
@@ -100,10 +103,66 @@ legacy_ready() {
 }
 
 legacy_init() {
+  # The byte cursor below must count UTF-8 log messages as bytes, too.
+  LC_ALL=C; export LC_ALL
   legacy_serial=0; legacy_owned=0; legacy_pending=0; legacy_uncertain=0; legacy_armed=0
   legacy_retry=0; legacy_tracked_pid=; legacy_fresh=0; legacy_age=0; legacy_previous_want=0
+  legacy_log_pid=; legacy_log_offset=0; legacy_table=; legacy_table_seq=0; legacy_table_used=0
+  legacy_power_previous=; legacy_waking=0
   test ! -e "$R/audio-owner.pending" || { legacy_pending=1; legacy_uncertain=1; }
   touch "$R/audio-owner.heartbeat"
+}
+
+legacy_read_power() {
+  legacy_power=$(sed -n 's/^.*"accessory"[[:space:]]*:[[:space:]]*\([01]\)[[:space:]]*[,}].*$/\1/p' "$LEGACY_STATE_DIR/nbt-aa-keyposition" 2>/dev/null) || legacy_power=
+  case "$legacy_power" in
+    0) legacy_waking=0 ;;
+    1) test "$legacy_power_previous" != 0 || legacy_waking=8 ;;
+    *) return 0 ;;
+  esac
+  legacy_power_previous=$legacy_power
+}
+
+# Observe the existing MOST listener; starting another --trace instance would
+# delete shared source/voice files. Read only new complete lines, not the whole
+# growing log each second. An incomplete line is read again on the next tick.
+legacy_observe_source() {
+  test -r "$R/knob.log" || return 0
+  set -- $(ls -ln "$R/knob.log" 2>/dev/null)
+  test "$#" -ge 5 || return 0
+  legacy_log_size=$5
+  case "$legacy_log_size" in ''|*[!0-9]*) return 0 ;; esac
+  if test "$legacy_log_pid" != "$legacy_pid" || test "$legacy_log_size" -lt "$legacy_log_offset"; then
+    legacy_log_pid=$legacy_pid; legacy_log_offset=0; legacy_table=
+  fi
+  test "$legacy_log_size" -gt "$legacy_log_offset" || return 0
+  tail -c +$((legacy_log_offset + 1)) "$R/knob.log" >"$R/audio-owner-events" 2>/dev/null || return 0
+  while IFS= read -r legacy_line; do
+    legacy_log_offset=$((legacy_log_offset + ${#legacy_line} + 1))
+    case "$legacy_line" in
+      '[Source] table:'*)
+        legacy_prefix='[Source] table:'
+        legacy_table=${legacy_line#"$legacy_prefix"}
+        legacy_table_seq=$((legacy_table_seq + 1)) ;;
+    esac
+  done <"$R/audio-owner-events"
+}
+
+legacy_source_lost() {
+  # Only a complete, sole, unmuted stock source proves the car is awake and
+  # B8 has gone. Empty/partial tables and phone/navigation interruptions defer.
+  set -- $legacy_table
+  test "$#" = 3 || return 1
+  case "$3" in
+    00) ;;
+    # The key has just turned on, but the stock player is still suspended.
+    # Restore B8 now, before the stock player becomes audible (state 00).
+    01) test "$legacy_waking" -gt 0 && test "$legacy_power_previous" = 1 || return 1 ;;
+    *) return 1 ;;
+  esac
+  case "$1:$2" in [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;; *) return 1 ;; esac
+  legacy_stock=$(cat "$R/audio-owner.source-before" 2>/dev/null) || return 1
+  test "$legacy_stock" != 00b8 && test "$1$2" = "$legacy_stock"
 }
 
 legacy_release() {
@@ -188,6 +247,14 @@ legacy_step() {
   # A new connection or unplug takes priority over the previous retry delay.
   if test "$legacy_want" != "$legacy_previous_want"; then legacy_retry=0; fi
   legacy_previous_want=$legacy_want
+  legacy_read_power
+  if test "$legacy_want" = 1; then
+    legacy_observe_source
+    if test "$legacy_owned" = 1 && test "$legacy_table_seq" != "$legacy_table_used" && legacy_source_lost; then
+      legacy_owned=0; legacy_retry=0
+      echo '[LegacyAudio] B8 lost while phone remained connected; rebuilding'
+    fi
+  fi
   if test "$legacy_retry" = 0; then
     if test "$legacy_want" = 1 && test "$legacy_uncertain" = 1; then
       if ! legacy_release; then legacy_retry=5; fi
@@ -199,6 +266,10 @@ legacy_step() {
       legacy_pending=1
       if legacy_command build; then
         legacy_owned=1; legacy_uncertain=0
+        # A successful ACK supersedes older table evidence. Never rebuild
+        # repeatedly from the same pre-build stock-source notification.
+        legacy_table_used=$legacy_table_seq
+        legacy_waking=0
         echo '[LegacyAudio] B8 acquired; phone audio held until unplug'
       else
         legacy_retry=5; legacy_uncertain=1
@@ -212,8 +283,29 @@ legacy_step() {
   if test "$legacy_want" = 1 && test "$legacy_owned" = 1; then
     legacy_publish_selection
   fi
+  test "$legacy_waking" -le 0 || legacy_waking=$((legacy_waking - 1))
   # Disabling the profile must not abandon a connection whose remove failed.
   test "$legacy_active" = 1 || test "$legacy_pending" = 1
+}
+
+legacy_wait() {
+  # Only around an actual key-off/wake cycle, watch at 100 ms intervals. Keep
+  # the normal one-second heartbeat/retry cadence for ordinary playback.
+  if test "$legacy_want" = 1 && { test "$legacy_power_previous" = 0 || test "$legacy_waking" -gt 0; }; then
+    legacy_wait_ticks=0
+    while test "$legacy_wait_ticks" -lt 10; do
+      sleep 0.1
+      legacy_wait_ticks=$((legacy_wait_ticks + 1))
+      legacy_read_power
+      if test "$legacy_waking" -gt 0; then
+        legacy_observe_source
+        if test "$legacy_owned" = 1 && test "$legacy_retry" = 0 &&
+           test "$legacy_table_seq" != "$legacy_table_used" && legacy_source_lost; then return 0; fi
+      fi
+    done
+  else
+    sleep 1
+  fi
 }
 
 legacy_lock() {
@@ -221,15 +313,15 @@ legacy_lock() {
   # starts fresh; a manual deploy reclaims stale locks only after a PID check.
   mkdir "$R/audio-owner.lock" 2>/dev/null || return 1
   if echo "$$" >"$R/audio-owner.lock/pid"; then return 0; fi
-  rmdir "$R/audio-owner.lock" 2>/dev/null
+  rm -r "$R/audio-owner.lock" 2>/dev/null
   return 1
 }
 
 legacy_cleanup() {
   trap - 0
   test "$legacy_pending" != 1 || legacy_release
-  rm -f "$R/audio-owner.heartbeat" "$R/audio-owner.lock/pid"
-  rmdir "$R/audio-owner.lock" 2>/dev/null
+  rm -f "$R/audio-owner.heartbeat" "$R/audio-owner.lock/pid" "$R/audio-owner-events"
+  rm -r "$R/audio-owner.lock" 2>/dev/null
 }
 
 legacy_main() {
@@ -239,12 +331,12 @@ legacy_main() {
   legacy_init
   trap legacy_cleanup 0
   trap 'exit 0' INT TERM
-  while legacy_step; do sleep 1; done
+  while legacy_step; do legacy_wait; done
 }
 
 case "${1:-}" in
   --environment) legacy_environment ;;
   --run) legacy_main ;;
-  --test-library) : ;; # Load the real state machine into the offline harness.
+  --library|--test-library) : ;; # Shared readiness checks; no audio ownership operations.
   *) echo 'Use --environment (sourced) or --run' >&2; return 2 2>/dev/null || exit 2 ;;
 esac

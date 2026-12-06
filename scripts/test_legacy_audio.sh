@@ -44,8 +44,14 @@ esac
 reply=$(cat "$NBT_AUDIO_RUNTIME/reply")
 case "$reply:$operation" in
   error:*|remove-error:remove) ;;
-  *:build) echo 1 >"$NBT_AUDIO_RUNTIME/connected" ;;
-  *:remove) echo 0 >"$NBT_AUDIO_RUNTIME/connected" ;;
+  *:build)
+    echo 1 >"$NBT_AUDIO_RUNTIME/connected"
+    if test ! -e "$NBT_AUDIO_RUNTIME/quiet-tables"; then
+      echo '[Source] table: 00 ea 04 00 b8 00' >>"$NBT_AUDIO_RUNTIME/knob.log"
+    fi ;;
+  *:remove)
+    echo 0 >"$NBT_AUDIO_RUNTIME/connected"
+    echo '[Source] table: 00 ea 00' >>"$NBT_AUDIO_RUNTIME/knob.log" ;;
 esac
 case "$reply:$operation" in
   error:*|remove-error:remove) echo "[Source] $operation handle $handle: ERROR 42" ;;
@@ -110,6 +116,147 @@ touch "$LEGACY_STATE_DIR/nbt-aa-hidden"
 legacy_step; legacy_step
 expect_builds 1; expect_removes 0
 ok 'returning to the OEM page keeps phone audio'
+
+fresh_case
+echo 3 >"$LEGACY_STATE_DIR/nbt-aa-media"
+connect_phone
+echo 0 >"$R/connected"
+echo '[Source] table: 00 ea 00' >>"$R/knob.log"
+legacy_step
+expect_builds 2
+test "$(cat "$R/connected")" = 1 || fail 'power wake did not restore the lost connection'
+test "$(cat "$LEGACY_STATE_DIR/nbt-aa-media")" = 3 || fail 'power wake forced phone playback'
+test ! -e "$LEGACY_STATE_DIR/nbt-aa-listen" || fail 'power wake used the PLAY-capable Listen action'
+legacy_step; legacy_step
+expect_builds 2
+ok 'same phone session recovers a lost B8 after power wake without forcing PLAY'
+
+fresh_case
+echo '{"keyPosition":{"running":1,"starting":0,"accessory":1}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+connect_phone
+echo '{"keyPosition":{"running":0,"starting":0,"accessory":0}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+echo '[Source] table: 00 ea 01' >>"$R/knob.log"
+legacy_step
+expect_builds 1
+echo '{"keyPosition":{"running":0,"starting":0,"accessory":1}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+legacy_step
+expect_builds 2
+ok 'key wake restores B8 before the suspended stock source becomes audible'
+
+fresh_case
+echo '{"keyPosition":{"accessory":1}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+connect_phone
+echo '[Source] table: 00 ea 01' >>"$R/knob.log"
+legacy_step
+expect_builds 1
+echo '{"keyPosition":{"accessory":0}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+legacy_step
+echo '{"keyPosition":{"accessory":12}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+legacy_step
+expect_builds 1
+echo '{"keyPosition":{"accessory":1}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+echo '[Source] table: 00 ea 04 00 90 00' >>"$R/knob.log"
+legacy_step
+expect_builds 1
+ok 'early recovery requires a real key wake and still defers telephone interruptions'
+
+fresh_case
+connect_phone
+echo '{"keyPosition":{"accessory":0}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+echo '[Source] table: 00 ea 01' >>"$R/knob.log"
+legacy_step
+echo '{"keyPosition":{"accessory":1}}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+echo error >"$R/reply"
+legacy_step
+test "$legacy_owned:$legacy_retry" = 0:5 || fail 'fixture did not fail its wake build'
+sleep() { echo "$1" >>"$R/sleeps"; }
+legacy_wait
+unset -f sleep
+test "$(grep -c '^0[.]1$' "$R/sleeps")" = 10 || fail 'failed wake shortened the one-second wait'
+BEAT=0
+legacy_step
+test "$legacy_age:$legacy_retry" = 1:4 || fail 'fast wake polling compressed lifecycle timers'
+expect_removes 0
+ok 'failed wake recovery keeps full retry and heartbeat timing'
+
+fresh_case
+connect_phone
+echo '[Source] table: 00 ea 04 00 b8 04 00 90 00' >>"$R/knob.log"
+legacy_step; legacy_step
+expect_builds 1
+echo '[Source] table: 00 ea 04 00 90 00' >>"$R/knob.log"
+legacy_step
+expect_builds 1
+echo '[Source] table: 00 ea 00' >>"$R/knob.log"
+legacy_step
+expect_builds 2
+ok 'muted B8 and telephone interruptions defer recovery until stock audio resumes'
+
+fresh_case
+connect_phone
+printf '[Source] table: 00 ea' >>"$R/knob.log"
+legacy_step
+expect_builds 1
+printf ' 00\n' >>"$R/knob.log"
+legacy_step
+expect_builds 2
+ok 'partial source log lines are retried and never mistaken for complete tables'
+
+fresh_case
+connect_phone
+for table in ' 00 ea' ' 00 ea 00 00 b8' ' xx ea 00' ' 00 90 00' ' 00 ea 01' ''; do
+  echo "[Source] table:$table" >>"$R/knob.log"
+  legacy_step
+done
+expect_builds 1
+ok 'malformed, empty, foreign and sleeping tables cannot trigger a rebuild'
+
+fresh_case
+connect_phone
+: >"$R/quiet-tables"
+echo '[Source] table: 00 ea 00' >>"$R/knob.log"
+legacy_step
+expect_builds 2
+legacy_step; legacy_step; legacy_step
+expect_builds 2
+ok 'a successful rebuild consumes older evidence even without a new table notification'
+
+fresh_case
+connect_phone
+legacy_step
+echo '[Source] table: 00 ea 00' >"$R/knob.log"
+legacy_step
+expect_builds 2
+ok 'a truncated native log resets the cursor and still detects lost audio'
+
+fresh_case
+connect_phone
+echo 'metadata: 中文曲名' >>"$R/knob.log"
+legacy_step
+echo '[Source] table: 00 ea 00' >>"$R/knob.log"
+legacy_step
+expect_builds 2
+test "$legacy_log_offset" -gt 0 || fail 'log cursor did not advance'
+ok 'UTF-8 metadata does not corrupt the byte cursor'
+
+fresh_case
+echo '[Source] table: 00 ea 00' >"$R/knob.log"
+connect_phone
+legacy_step; legacy_step
+expect_builds 1
+rm -f "$R/knob.log"
+legacy_step
+expect_builds 1
+ok 'initial acquisition supersedes old tables and missing logs do not invent a loss'
+
+fresh_case
+legacy_lock || fail 'fixture could not take its private lock'
+legacy_pending=0
+rmdir() { fail 'QNX has no rmdir utility'; }
+legacy_cleanup
+unset -f rmdir
+test ! -e "$R/audio-owner.lock" || fail 'cleanup left an empty lock'
+ok 'private lock cleanup works without the unavailable rmdir utility'
 
 fresh_case
 connect_phone
