@@ -142,6 +142,7 @@ if test $MODE != classic; then
   if test -f $P/mode.dpi; then DPI=`sed 1q $P/mode.dpi`; fi
 fi
 echo "picture mode $MODE, dpi $DPI"
+if test -e $P/trip.off; then export NBT_TRIP=0; echo "trip.off: NBT_TRIP=0"; fi
 cd $R
 NBT_VID_DPI=$DPI NBT_VID_INSETS=0,180,0,0 LD_LIBRARY_PATH=/opt/mm/lib:/opt/mm/lib/cinemo:/lib:/usr/lib ./native_service </dev/null >$R/native.log 2>&1 &
 echo "native_service started pid=$!"
@@ -156,12 +157,6 @@ if test "$AUTO_DISPLAY" = 1; then
   if cp "$P/display-owner.sh" "$R/display-owner.sh" && chmod 700 "$R/display-owner.sh"; then
     on -d -s sh "$R/display-owner.sh" --run </dev/null >>"$R/display-owner.log" 2>&1
     echo "automatic CarPlay display companion started"
-  fi
-fi
-if test "$LEGACY_AUDIO" = 1 && test -f "$P/vol-owner.sh" && test -f "$P/nbt_vol_watch" && test ! -e "$P/vol-owner.off"; then
-  if cp "$P/nbt_vol_watch" "$R/nbt_vol_watch" && chmod 700 "$R/nbt_vol_watch" && cp "$P/vol-owner.sh" "$R/vol-owner.sh" && chmod 700 "$R/vol-owner.sh"; then
-    on -d -s sh "$R/vol-owner.sh" --run </dev/null >>"$R/vol-owner.log" 2>&1
-    echo "legacy CarPlay volume companion started"
   fi
 fi
 

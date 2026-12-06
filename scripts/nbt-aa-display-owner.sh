@@ -6,8 +6,20 @@ S=${NBT_DISPLAY_STATE_DIR:-/fs/ram3}
 NBT_AUDIO_PACKAGE=$P; NBT_AUDIO_RUNTIME=$R; NBT_AUDIO_STATE_DIR=$S
 . "$P/audio-owner.sh" --library || exit 1
 
-display_enabled() { test "$(cat "$P/display-profile" 2>/dev/null)" = connect; }
-display_pdc_off() { grep -q '"PDCStatus"[[:space:]]*:[[:space:]]*2[[:space:]]*[,}]' "$S/nbt-aa-pdc" 2>/dev/null; }
+display_enabled() {
+  display_prof=
+  test -r "$P/display-profile" && IFS= read -r display_prof <"$P/display-profile"
+  test "$display_prof" = connect
+}
+display_pdc_off() {
+  display_pdc_line=
+  test -r "$S/nbt-aa-pdc" && IFS= read -r display_pdc_line <"$S/nbt-aa-pdc" || return 1
+  case "$display_pdc_line" in
+    *'"PDCStatus":2,'*|*'"PDCStatus":2}'*|*'"PDCStatus": 2,'*|*'"PDCStatus": 2}'*|*'"PDCStatus" : 2,'*|*'"PDCStatus" : 2}'*)
+      return 0 ;;
+  esac
+  return 1
+}
 display_alive() { legacy_service_alive; }
 display_fresh() {
   if test "$display_pid" != "$legacy_pid" || test "$R/status.txt" -nt "$R/display-owner.heartbeat"; then
@@ -16,7 +28,9 @@ display_fresh() {
   test "$display_age" -lt 8
 }
 display_cancel_show() {
-  test "$(cat "$S/nbt-aa-show" 2>/dev/null)" != auto-display || rm -f "$S/nbt-aa-show"
+  display_show_cur=
+  test -r "$S/nbt-aa-show" && IFS= read -r display_show_cur <"$S/nbt-aa-show"
+  test "$display_show_cur" != auto-display || rm -f "$S/nbt-aa-show"
 }
 # Only newly queued leave records at a new-connection boundary need ordering.
 # CarPlay prints seconds modulo100000. Reduce first so arithmetic also fits
@@ -29,18 +43,23 @@ display_stamp_ms() {
   echo $(( (display_seconds % 100000) * 1000 + ${display_fraction:-0} ))
 }
 display_save() {
+  display_snap="$display_connected $display_phase $display_focus $display_stock|$display_cursor"
+  test "$display_snap" != "$display_last_saved" || return 0
   { echo "$display_connected $display_phase $display_focus $display_stock"; echo "$display_cursor"; } >"$R/display-owner.state.tmp"
   mv "$R/display-owner.state.tmp" "$R/display-owner.state"
+  display_last_saved=$display_snap
 }
 display_init() {
   display_connected=0; display_phase=idle; display_focus=0; display_cursor=
   display_pid=; display_age=0; display_wait=0; display_tries=0
   display_visible=0; display_stock=0
+  display_last_saved=; display_plog_sig=
   if test -r "$R/display-owner.state"; then
     { read -r display_connected display_phase display_focus display_stock; IFS= read -r display_cursor; } <"$R/display-owner.state"
     case "$display_connected:$display_focus" in 0:0|0:1|1:0|1:1) ;; *) display_connected=0; display_focus=0 ;; esac
     case "$display_phase" in idle|pending|requesting|shown|left|failed) ;; *) display_phase=idle ;; esac
     case "$display_stock" in 0|1|2) ;; *) display_stock=0 ;; esac
+    display_last_saved="$display_connected $display_phase $display_focus $display_stock|$display_cursor"
   else
     display_cursor=$(sed -n '/hold focus/p; /check: leave key/p; /verify: no hold/p' "$S/nbt-aa-plugin.log" 2>/dev/null | tail -n 1)
     case "$display_cursor" in *'hold focus 1,'*) display_focus=1 ;; esac
@@ -48,6 +67,17 @@ display_init() {
   touch "$R/display-owner.heartbeat"
 }
 display_events() {
+  if test ! -r "$S/nbt-aa-plugin.log"; then
+    display_plog_sig=
+    return 0
+  fi
+  set -- $(ls -ln "$S/nbt-aa-plugin.log" 2>/dev/null)
+  display_cur_sig="${5:-}:${6:-}:${7:-}:${8:-}"
+  case "$display_phase" in
+    pending|requesting) ;;
+    *) test "$display_cur_sig" != "$display_plog_sig" || return 0 ;;
+  esac
+  display_plog_sig=$display_cur_sig
   sed -n '/hold focus/p; /check: leave key/p; /verify: no hold/p' "$S/nbt-aa-plugin.log" 2>/dev/null >"$R/display-owner.events"
   display_seen=0; test -n "$display_cursor" || display_seen=1
   display_last=
@@ -78,6 +108,7 @@ display_events() {
   if test -n "$display_last"; then
     if test "$display_seen" = 0; then
       display_cursor=
+      display_plog_sig=
       display_events
       return
     fi
@@ -96,14 +127,21 @@ display_disconnect() {
   echo '[AutoDisplay] phone disconnected; automatic show cancelled'
 }
 display_tick() {
-  display_enabled || { display_cancel_show; return 1; }
+  if test "${display_cache_profile:-0}" != 1; then
+    display_enabled || { display_cancel_show; return 1; }
+  fi
   display_boundary_leave=
   display_boundary_entered=0; display_boundary_exit_from_page=0
   display_events
   display_status=0; display_ready=0
   if legacy_read_status && display_alive && display_fresh; then
     display_status=1
-    if test "$legacy_phone" = 1 && legacy_ready && test "$legacy_kind" = carplay; then display_ready=1; fi
+    if test "$legacy_phone" = 1; then
+      case "$display_connected:$display_phase:$display_stock" in
+        0:*|*:pending:*|*:requesting:*|*:*:1|*:*:2)
+          if legacy_ready && test "$legacy_kind" = carplay; then display_ready=1; fi ;;
+      esac
+    fi
   fi
   # Consume queued old events before arming physical presence. If the same
   # batch includes an exit after the new RECORD, honor that new choice too.
@@ -202,6 +240,7 @@ display_main() {
   mkdir "$R/display-owner.lock" 2>/dev/null || return 0
   if ! echo "$$" >"$R/display-owner.lock/pid"; then rm -r "$R/display-owner.lock"; return 1; fi
   display_init
+  display_cache_profile=1
   trap display_cleanup 0
   trap 'exit 0' INT TERM
   while display_tick; do sleep 1; done

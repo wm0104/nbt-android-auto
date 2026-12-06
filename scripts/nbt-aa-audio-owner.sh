@@ -7,7 +7,9 @@ R=${NBT_AUDIO_RUNTIME:-/fs/ram3/nbt-aa-native}
 LEGACY_STATE_DIR=${NBT_AUDIO_STATE_DIR:-/fs/ram3}
 
 legacy_enabled() {
-  test "$(cat "$P/audio-profile" 2>/dev/null)" = legacy-b8
+  legacy_prof=
+  test -r "$P/audio-profile" && IFS= read -r legacy_prof <"$P/audio-profile"
+  test "$legacy_prof" = legacy-b8
 }
 
 legacy_environment() {
@@ -15,7 +17,9 @@ legacy_environment() {
   export NBT_AA_MEDIA_OUT=input_stereo_3 NBT_AA_PROMPT_OUT=''
   export NBT_PROMPT_CONN=0 NBT_PLAY_AUX=0 NBT_AUX_SOURCE=b8
   # Only the matching opt-in input patch uses the legacy wheel layout.
-  if test "$(cat "$P/wheel-controls" 2>/dev/null)" = prev-first; then
+  legacy_wc=
+  test -r "$P/wheel-controls" && IFS= read -r legacy_wc <"$P/wheel-controls"
+  if test "$legacy_wc" = prev-first; then
     export NBT_WHEEL_AUX_ONLY=0 NBT_WHEEL_LAYOUT=prev-first
   fi
 }
@@ -114,11 +118,20 @@ legacy_init() {
 }
 
 legacy_read_power() {
-  legacy_power=$(sed -n 's/^.*"accessory"[[:space:]]*:[[:space:]]*\([01]\)[[:space:]]*[,}].*$/\1/p' "$LEGACY_STATE_DIR/nbt-aa-keyposition" 2>/dev/null) || legacy_power=
+  legacy_kp=
+  test -r "$LEGACY_STATE_DIR/nbt-aa-keyposition" && IFS= read -r legacy_kp <"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+  case "$legacy_kp" in
+    *'"accessory":0,'*|*'"accessory":0}'*|*'"accessory": 0,'*|*'"accessory": 0}'*|*'"accessory":0 '*|*'"accessory": 0 '*)
+      legacy_power=0 ;;
+    *'"accessory":1,'*|*'"accessory":1}'*|*'"accessory": 1,'*|*'"accessory": 1}'*|*'"accessory":1 '*|*'"accessory": 1 '*)
+      legacy_power=1 ;;
+    *)
+      legacy_power=
+      return 0 ;;
+  esac
   case "$legacy_power" in
     0) legacy_waking=0 ;;
     1) test "$legacy_power_previous" != 0 || legacy_waking=8 ;;
-    *) return 0 ;;
   esac
   legacy_power_previous=$legacy_power
 }
@@ -161,7 +174,8 @@ legacy_source_lost() {
     *) return 1 ;;
   esac
   case "$1:$2" in [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;; *) return 1 ;; esac
-  legacy_stock=$(cat "$R/audio-owner.source-before" 2>/dev/null) || return 1
+  legacy_stock=
+  test -r "$R/audio-owner.source-before" && IFS= read -r legacy_stock <"$R/audio-owner.source-before" || return 1
   test "$legacy_stock" != 00b8 && test "$1$2" = "$legacy_stock"
 }
 
@@ -185,7 +199,8 @@ legacy_source_valid() {
 }
 
 legacy_publish_selection() {
-  legacy_current=$(cat "$LEGACY_STATE_DIR/nbt-aa-source" 2>/dev/null) || legacy_current=
+  legacy_current=
+  test -r "$LEGACY_STATE_DIR/nbt-aa-source" && IFS= read -r legacy_current <"$LEGACY_STATE_DIR/nbt-aa-source"
   test "$legacy_current" != 00b8 || return 0
   if legacy_source_valid "$legacy_current"; then
     echo "$legacy_current" >"$R/audio-owner.source-before"
@@ -199,9 +214,11 @@ legacy_publish_selection() {
 }
 
 legacy_restore_selection() {
-  legacy_current=$(cat "$LEGACY_STATE_DIR/nbt-aa-source" 2>/dev/null) || legacy_current=
+  legacy_current=
+  test -r "$LEGACY_STATE_DIR/nbt-aa-source" && IFS= read -r legacy_current <"$LEGACY_STATE_DIR/nbt-aa-source"
   if test "$legacy_current" = 00b8 || ! legacy_source_valid "$legacy_current"; then
-    legacy_original=$(cat "$R/audio-owner.source-before" 2>/dev/null) || legacy_original=none
+    legacy_original=none
+    test -r "$R/audio-owner.source-before" && IFS= read -r legacy_original <"$R/audio-owner.source-before"
     legacy_source_valid "$legacy_original" || legacy_original=none
     echo "$legacy_original" >"$LEGACY_STATE_DIR/nbt-aa-source.legacy"
     chmod 644 "$LEGACY_STATE_DIR/nbt-aa-source.legacy"
@@ -214,8 +231,12 @@ legacy_step() {
   legacy_want=0
   legacy_ready_now=0
   legacy_reason=disabled
-  legacy_active=0
-  legacy_enabled && test ! -e "$P/disabled" && legacy_active=1
+  if test "${legacy_cache_profile:-0}" = 1; then
+    legacy_active=$legacy_cached_active
+  else
+    legacy_active=0
+    legacy_enabled && test ! -e "$P/disabled" && legacy_active=1
+  fi
   test "$legacy_retry" -le 0 || legacy_retry=$((legacy_retry - 1))
   if test "$legacy_active" = 1 && legacy_read_status && legacy_service_alive; then
     if test "$legacy_tracked_pid" != "$legacy_pid"; then
@@ -230,7 +251,7 @@ legacy_step() {
     fi
     if test "$legacy_phone" = 1 && test "$legacy_state" != stopped &&
        test "$legacy_age" -lt 8; then
-      if test "$legacy_fresh" = 1 && legacy_ready; then
+      if test "$legacy_armed" = 0 && test "$legacy_fresh" = 1 && legacy_ready; then
         legacy_armed=1; legacy_ready_now=1
       fi
       # No hidden/page check: returning to iDrive keeps phone audio.
@@ -329,6 +350,9 @@ legacy_main() {
   test -d "$R" || return 1
   legacy_lock || return 0
   legacy_init
+  legacy_cache_profile=1
+  legacy_cached_active=0
+  legacy_enabled && test ! -e "$P/disabled" && legacy_cached_active=1
   trap legacy_cleanup 0
   trap 'exit 0' INT TERM
   while legacy_step; do legacy_wait; done

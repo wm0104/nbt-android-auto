@@ -669,7 +669,6 @@
           <checkbox id="827" textModel="900" action="702" model="790" text="Connect automatically"/>
           <checkbox id="828" action="703" model="791" textModel="757" text="Listen to audio"/>
           <checkbox id="822" textModel="901" action="712" model="793" text="Hold BACK to show"/>
-          <checkbox id="823" textModel="902" action="713" model="794" text="Show info overlay"/>
           <button id="826" action="716" model="753" text="Reset"/>
           <button id="825" action="715" model="752" text="Advanced"/>
         </components>
@@ -679,27 +678,16 @@
           <checkbox id="821" textModel="903" action="711" model="792" text="Full screen display *"/>
           <checkbox id="831" textModel="904" action="721" model="796" text="Use software decoder *"/>
           <checkbox id="832" textModel="905" action="722" model="797" text="Limit frame rate *"/>
-          <checkbox id="833" textModel="906" action="723" model="798" text="Show frame rate"/>
-          <checkbox id="834" textModel="907" action="724" model="799" text="Display volume changes"/>
-          <checkbox id="824" textModel="908" action="714" model="795" text="Use large info overlay"/>
-          <!-- nbt_decoder's trip box next to the phone's navigation bar, lower (the other overlays stay) -->
-          <checkbox id="837" textModel="909" action="735" model="787" text="Alternative overlay position"/>
           <!-- CarPlay's rounded corners; unticked square ones, from the next connection on -->
           <checkbox id="838" textModel="910" action="736" model="788" text="Prefer rounded corners"/>
           <!-- unticked (the default): CarPlay calls through the car's own ring / call connections without Bluetooth (after a reboot) -->
           <checkbox id="839" textModel="911" action="737" model="780" text="Maintain Bluetooth *"/>
-          <!-- Maintain Bluetooth unticked: the controller's TEL key opens CarPlay's Phone app instead of iDrive's Telephone menu -->
-          <checkbox id="840" textModel="912" action="738" model="781" text="TEL to CarPlay when BT off"/>
           <!-- Maintain Bluetooth unticked: the steering wheel's PHONE key shows the iPhone's favourites first in the cluster -->
           <checkbox id="845" textModel="913" action="739" model="782" text="Favourites before Recent calls"/>
           <!-- the controller's NAV: the picture to the front, the phone's navigation app opened -->
           <checkbox id="846" action="740" model="783" textModel="760" text="NAV to CarPlay / Android Auto"/>
           <!-- the car's icon in CarPlay / Android Auto: favourite button 8 instead of MENU -->
           <checkbox id="847" textModel="914" action="741" model="784" text="BMW to favourite 8"/>
-          <!-- when a session ends, the audio source it started on comes back (nbt_knob) -->
-          <checkbox id="836" textModel="915" action="733" model="786" text="Restore audio source"/>
-          <!-- the picture stays hidden (nbt_decoder), to watch what iDrive does on our pages -->
-          <checkbox id="835" textModel="916" action="725" model="789" text="Debug interaction"/>
           <button id="86" action="80" model="82" text="Reboot"/>
         </components>
       </hmiState>

@@ -19,8 +19,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import build_vol_watch
 import patch_carplay_dyn_gain
+import patch_knob_vol3
 import patch_legacy_wheel
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,8 +29,11 @@ ASSET = 'NBT-AndroidAuto-Installer-2026.12.04.13-fbab094a-python.zip'
 SHA256 = 'd25171c150a243c0010d5d64fbc0099bc6a525c4e05eaf7d1485c4611f560d69'
 
 
+REMOVED_CHECKBOX_IDS = frozenset({'823', '824', '837', '834', '833', '840', '835', '836'})
+
+
 def verify_layout(original, translated):
-    """Allow independent text models while preserving every functional binding."""
+    """Allow independent text models and pruned unused checkboxes while preserving all bindings."""
     old_ids = {node.get('id') for node in original.iter() if node.get('id') and node.tag != 'property'}
     ids = [node.get('id') for node in translated.iter() if node.get('id') and node.tag != 'property']
     if len(ids) != len(set(ids)):
@@ -41,21 +44,26 @@ def verify_layout(original, translated):
         if model.tag != 'textIdModel' or set(model.attrib) != {'id', 'textId', 'preinst'} or model.get('preinst') != 'false':
             raise SystemExit('Only static text resource models may be added to the published plugin')
     old_nodes = {node.get('id'): node for node in original.iter() if node.get('id')}
-    used = set()
+    # Strip the intentionally pruned checkboxes from original before structural comparison
+    for parent in original.iter():
+        for child in list(parent):
+            if child.tag == 'checkbox' and child.get('id') in REMOVED_CHECKBOX_IDS:
+                parent.remove(child)
     for node in translated.iter('checkbox'):
+        if node.get('id') in REMOVED_CHECKBOX_IDS:
+            raise SystemExit('Pruned checkbox still present: ' + node.get('id'))
         model = node.get('textModel')
         if model in added:
             if old_nodes[node.get('id')].get('textModel'):
                 raise SystemExit('Existing dynamic text binding changed')
-            used.add(model)
             node.attrib.pop('textModel')
-    if used != set(added):
-        raise SystemExit('Added text models must label existing checkboxes')
     for model in added.values():
         models.remove(model)
     for layout in (original, translated):
         for node in layout.iter():
             node.attrib.pop('text', None)
+            node.text = (node.text or '').strip() or None
+            node.tail = None
     if ET.tostring(original) != ET.tostring(translated):
         raise SystemExit('Chinese layout models/actions differ from the published native plugin')
 
@@ -63,7 +71,7 @@ def verify_layout(original, translated):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, help='downloaded upstream Python installer ZIP')
-    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2-audio3-wheel1-display1-wake1-vol1')
+    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2-audio3-wheel1-display1-wake1-vol3-opt1')
     parser.add_argument('--most-minor', type=int, choices=(2, 4), help='verified MOST interface minor version for this car')
     parser.add_argument('--audio-profile', choices=('upstream', 'legacy-b8'), default='upstream',
                         help='legacy-b8 is the car-tested audio profile for this MOST 4.2 car')
@@ -127,7 +135,10 @@ def main():
             elif entry['source'] == 'rt/boot.sh':
                 data = (ROOT / 'scripts/nbt-aa-boot.sh').read_bytes().replace(b'\r\n', b'\n')
             elif entry['source'] == 'rt/nbt_knob' and args.wheel_controls == 'prev-first':
-                data = patch_legacy_wheel.patch_knob(upstream_knob)
+                if args.volume_profile == 'legacy-b8-dyn':
+                    data = patch_knob_vol3.patch_knob_vol3(upstream_knob)
+                else:
+                    data = patch_legacy_wheel.patch_knob(upstream_knob)
                 patched_programs.append('rt/nbt_knob')
             elif entry['source'] == 'rt/nbt_carplay' and args.volume_profile == 'legacy-b8-dyn':
                 data = patch_carplay_dyn_gain.patch_carplay((payload / relative).read_bytes())
@@ -158,9 +169,8 @@ def main():
             additions['display-profile'] = (b'connect\n', '644')
             additions['display-owner.sh'] = ((ROOT / 'scripts/nbt-aa-display-owner.sh').read_bytes().replace(b'\r\n', b'\n'), '700')
         if args.volume_profile == 'legacy-b8-dyn':
-            additions['nbt_vol_watch'] = (build_vol_watch.build_vol_watch(upstream_knob), '700')
-            additions['vol-owner.sh'] = ((ROOT / 'scripts/nbt-aa-vol-owner.sh').read_bytes().replace(b'\r\n', b'\n'), '700')
-            patched_programs.append('rt/nbt_vol_watch')
+            additions['cluster-off'] = (b'', '644')
+            additions['trip.off'] = (b'', '644')
         for name, (data, mode) in additions.items():
             (payload / 'rt' / name).write_bytes(data)
             manifest['files'].append({'source': 'rt/' + name, 'target': runtime_target + '/' + name,
@@ -199,7 +209,7 @@ def main():
                 if args.display_profile == 'connect':
                     readme.write('- 插线自动进入 CarPlay（display1）：新连接自动切入一次，主动退回原车不抢回，拔线自动回原车。\n')
                 if args.volume_profile == 'legacy-b8-dyn':
-                    readme.write('- 纯 USB 动态音量降到 0 静音（vol1）：中控音量旋钮与方向盘加减支持 30 档柔和曲线平滑降到彻底静音，仅在连上 CarPlay（00b8）时生效，不影响任何原车音源。\n')
+                    readme.write('- 纯 USB 动态音量降到 0 静音与零进程去卡顿（vol3 / opt1）：音量逻辑直接内嵌于 nbt_knob，无额外进程与第二 MOST 客户端；中控与方向盘支持 30 档柔和曲线降到彻底静音，同时停用非全液晶仪表箭头与行程浮窗轮询。\n')
         for name in ('LICENSE', 'LICENSE-GPL-3.0.txt', 'LICENSE-Noto.txt', 'NOTICE.md'):
             license_path = payload / 'licenses' / name
             license_path.parent.mkdir(exist_ok=True)

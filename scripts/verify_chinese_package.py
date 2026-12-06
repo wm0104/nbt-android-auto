@@ -10,8 +10,8 @@ import zipfile
 import argparse
 
 from package_chinese_release import ROOT, TAG
-import build_vol_watch
 import patch_carplay_dyn_gain
+import patch_knob_vol3
 import patch_legacy_wheel
 
 
@@ -37,7 +37,10 @@ def verify_manifest(manifest, read):
             assert b'wheel-controls' in owner
     if manifest['localization'].get('wheel_controls') == 'prev-first':
         assert read('rt/wheel-controls') == b'prev-first\n'
-        assert hashlib.sha256(read('rt/nbt_knob')).hexdigest() == patch_legacy_wheel.PATCHED_SHA256
+        want_knob = (patch_knob_vol3.VOL3_SHA256
+                     if manifest['localization'].get('volume_profile') == 'legacy-b8-dyn'
+                     else patch_legacy_wheel.PATCHED_SHA256)
+        assert hashlib.sha256(read('rt/nbt_knob')).hexdigest() == want_knob
     if manifest['localization'].get('display_profile') == 'connect':
         assert read('rt/display-profile') == b'connect\n'
         disp = read('rt/display-owner.sh')
@@ -45,10 +48,10 @@ def verify_manifest(manifest, read):
         assert b'NBT_AA_FAVORITE=0' in read('rt/boot.sh')
     if manifest['localization'].get('volume_profile') == 'legacy-b8-dyn':
         assert hashlib.sha256(read('rt/nbt_carplay')).hexdigest() == patch_carplay_dyn_gain.PATCHED_SHA256
-        assert hashlib.sha256(read('rt/nbt_vol_watch')).hexdigest() == build_vol_watch.WATCH_SHA256
-        vol = read('rt/vol-owner.sh')
-        assert vol.startswith(b'#!/bin/sh\n') and b'\r' not in vol
-        assert b'vol-owner.sh' in read('rt/boot.sh')
+        assert read('rt/cluster-off') == b''
+        assert read('rt/trip.off') == b''
+        assert b'NBT_TRIP=0' in read('rt/boot.sh')
+        assert b'vol-owner.sh' not in read('rt/boot.sh')
     xml = ET.fromstring(read('plugin/NbtAndroidAuto.xml'))
     assert xml.find('pluginApp').get('applicationType') == 'OnlineServices'
     models = {node.get('id'): node for node in xml.iter('textIdModel')}
@@ -98,7 +101,9 @@ def main():
     assert installer.load_manifest()['version'] == manifest['version']
     print('Python installer, payload checksums, Unicode checkbox bindings and 93 text IDs verified.')
 
-    windows = ROOT / 'release' / ('NBT-AndroidAuto-Installer-' + manifest['version'] + '.exe')
+    windows = ROOT / 'release' / 'NBT-AndroidAuto-Zh-CN.exe'
+    if not windows.is_file():
+        windows = ROOT / 'release' / ('NBT-AndroidAuto-Installer-' + manifest['version'] + '.exe')
     if args.require_windows:
         assert windows.is_file(), 'Windows EXE missing for ' + manifest['version']
     if windows.is_file():
