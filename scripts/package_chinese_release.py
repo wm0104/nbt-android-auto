@@ -20,6 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import patch_carplay_dyn_gain
+import patch_carplay_usbfast
 import patch_knob_vol3
 import patch_legacy_wheel
 
@@ -71,7 +72,7 @@ def verify_layout(original, translated):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, help='downloaded upstream Python installer ZIP')
-    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2-audio3-wheel1-display1-wake1-vol3-opt1')
+    parser.add_argument('--version', default='2026.12.04.13-fbab094a-zh-CN-menus-fix2-audio3-wheel1-display1-wake1-vol3-usbfast1')
     parser.add_argument('--most-minor', type=int, choices=(2, 4), help='verified MOST interface minor version for this car')
     parser.add_argument('--audio-profile', choices=('upstream', 'legacy-b8'), default='upstream',
                         help='legacy-b8 is the car-tested audio profile for this MOST 4.2 car')
@@ -81,6 +82,8 @@ def main():
                         help='connect enables car-verified automatic CarPlay entry on USB connect and return on unplug')
     parser.add_argument('--volume-profile', choices=('upstream', 'legacy-b8-dyn'), default='upstream',
                         help='legacy-b8-dyn enables car-verified 30-step pure-USB CarPlay dynamic volume-to-zero')
+    parser.add_argument('--usb-profile', choices=('upstream', 'fast'), default='upstream',
+                        help='fast enables car-verified pure-USB connection speed patch (usbfast1, 13.91s -> 7.75s)')
     args = parser.parse_args()
     if args.audio_profile == 'legacy-b8' and args.most_minor != 2:
         parser.error('legacy-b8 is prepared only for the verified MOST 4.2 car; use --most-minor 2')
@@ -140,8 +143,12 @@ def main():
                 else:
                     data = patch_legacy_wheel.patch_knob(upstream_knob)
                 patched_programs.append('rt/nbt_knob')
-            elif entry['source'] == 'rt/nbt_carplay' and args.volume_profile == 'legacy-b8-dyn':
-                data = patch_carplay_dyn_gain.patch_carplay((payload / relative).read_bytes())
+            elif entry['source'] == 'rt/nbt_carplay' and (args.volume_profile == 'legacy-b8-dyn' or args.usb_profile == 'fast'):
+                data = (payload / relative).read_bytes()
+                if args.volume_profile == 'legacy-b8-dyn':
+                    data = patch_carplay_dyn_gain.patch_carplay(data)
+                if args.usb_profile == 'fast':
+                    data = patch_carplay_usbfast.patch_carplay(data)
                 patched_programs.append('rt/nbt_carplay')
             else:
                 continue
@@ -188,6 +195,7 @@ def main():
             'wheel_controls': args.wheel_controls,
             'display_profile': args.display_profile,
             'volume_profile': args.volume_profile,
+            'usb_profile': args.usb_profile,
             'candidate': False,
         }
         (payload / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
@@ -210,6 +218,8 @@ def main():
                     readme.write('- 插线自动进入 CarPlay（display1）：新连接自动切入一次，主动退回原车不抢回，拔线自动回原车。\n')
                 if args.volume_profile == 'legacy-b8-dyn':
                     readme.write('- 纯 USB 动态音量降到 0 静音与零进程去卡顿（vol3 / opt1）：音量逻辑直接内嵌于 nbt_knob，无额外进程与第二 MOST 客户端；中控与方向盘支持 30 档柔和曲线降到彻底静音，同时停用非全液晶仪表箭头与行程浮窗轮询。\n')
+                if args.usb_profile == 'fast':
+                    readme.write('- 纯 USB 连接提速（usbfast1）：优化 4 处 USB 枚举与 iPod 清理等待，不动音视频管道，实车首帧连接耗时由 13.91s 降至 7.75s（0 丢帧）。\n')
         for name in ('LICENSE', 'LICENSE-GPL-3.0.txt', 'LICENSE-Noto.txt', 'NOTICE.md'):
             license_path = payload / 'licenses' / name
             license_path.parent.mkdir(exist_ok=True)

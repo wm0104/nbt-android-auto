@@ -58,6 +58,8 @@ T = {
     'install': '安装 / 更新',
     'uninstall': '卸载',
     'logs': '保存诊断日志',
+    'reboot': '重启主机',
+    'confirm_reboot': '确定通过车辆网关重启 NBT 主机？请确保车辆处于静止安全状态。',
     'intro': '用 ENET 网线连接电脑与车辆，打开点火开关，然后输入车机 IP 地址和 root 密码。',
     'confirm_uninstall': '确定从 NBT 车机移除 CarPlay / Android Auto？',
     'done_install': '安装完成。请长按音量电源键约 30 秒重启 iDrive，然后进入「互联驾驶 → CarPlay / Android Auto」。',
@@ -308,9 +310,55 @@ def install(nbt, log, root='', force=False, gateway=''):
             else:
                 log(tr('gateway_missing'))
     nbt.run("echo '%s' > '%s/VERSION'" % (manifest.get('version', '?'), root + RT_DIR))
+    apply_sport_gauges_coexistence(nbt, log, root)
     _, out, _ = nbt.run("ls -l '%s' '%s'" % (root + RT_DIR, root + PLUGIN_DIR), check=False)
     log(out.decode('utf-8', 'replace').rstrip())
     log(tr('done_install'))
+
+
+def apply_sport_gauges_coexistence(nbt, log, root=''):
+    """If M 性能仪表 (NbtSportGauges) is already installed, keep shared EARLYVIDEO (1024)
+    coexistence working automatically without requiring the user to re-run the gauge installer."""
+    sport_dir = root + '/var/opt/hmi/data/rw/Plugins/NbtSportGauges'
+    wrapper = sport_dir + '/nbt_decoder_wrapper.sh'
+    if nbt.run("test -r '%s'" % wrapper, check=False)[0] != 0:
+        return
+    log('  检测到车机已安装 M 性能仪表，正在自动配置双插件共存路由...')
+    rt = root + RT_DIR
+    dec = rt + '/nbt_decoder'
+    dec_bak = rt + '/nbt_decoder.bak'
+    rc, head, _ = nbt.run("dd if='%s' bs=4 count=1 2>/dev/null" % dec, check=False)
+    rc_sz, sz_out, _ = nbt.run("ls -ln '%s' 2>/dev/null" % dec, check=False)
+    dec_size = 0
+    if rc_sz == 0:
+        parts = sz_out.decode('ascii', 'replace').split()
+        if len(parts) >= 5 and parts[4].isdigit():
+            dec_size = int(parts[4])
+    if rc == 0 and head.startswith(b'\x7fELF') and dec_size >= 1000000:
+        nbt.run("cp -f '%s' '%s.tmp' && chmod 700 '%s.tmp' && mv -f '%s.tmp' '%s'"
+                % (dec, dec_bak, dec_bak, dec_bak, dec_bak))
+        nbt.run("cp -f '%s' '%s.tmp' && chmod 700 '%s.tmp' && mv -f '%s.tmp' '%s'"
+                % (wrapper, dec, dec, dec, dec))
+        nbt.run("rm -f '%s/decoder.sw' '%s/sport_added_sw'" % (rt, sport_dir), check=False)
+        log('    ✓ 已备份原版解码器 (nbt_decoder.bak) 并启用共享视频路由')
+    else:
+        log('    ! 跳过解码器包装（未检测到有效 ELF，保持原样）')
+
+    sport_ns = sport_dir + '/sport_native_service'
+    ns = rt + '/native_service'
+    ns_bak = rt + '/native_service.bak-sport'
+    if nbt.run("test -x '%s'" % sport_ns, check=False)[0] == 0:
+        already_v1 = nbt.run("grep -q 'sport\\.owner-v1' '%s' 2>/dev/null" % ns, check=False)[0] == 0
+        if not already_v1:
+            rc_ns, head_ns, _ = nbt.run("dd if='%s' bs=4 count=1 2>/dev/null" % ns, check=False)
+            rc_sp, head_sp, _ = nbt.run("dd if='%s' bs=4 count=1 2>/dev/null" % sport_ns, check=False)
+            if rc_ns == 0 and head_ns.startswith(b'\x7fELF') and rc_sp == 0 and head_sp.startswith(b'\x7fELF'):
+                nbt.run("cp -f '%s' '%s.tmp' && chmod 700 '%s.tmp' && mv -f '%s.tmp' '%s'"
+                        % (ns, ns_bak, ns_bak, ns_bak, ns_bak))
+                nbt.run("cp -f '%s' '%s.tmp' && chmod 700 '%s.tmp' && mv -f '%s.tmp' '%s'"
+                        % (sport_ns, ns, ns, ns, ns))
+                log('    ✓ 已启用共享协调服务（原版已备份至 native_service.bak-sport）')
+    log('  ✓ M 性能仪表共存配置完成（重启车机后 CarPlay 与仪表自动共存）')
 
 
 def uninstall(nbt, log, root=''):
@@ -377,6 +425,55 @@ def reboot(nbt, log):
             break
         time.sleep(0.1)
     log(tr('rebooted'))
+
+
+def reboot_via_hsfz(gateway, log, timeout=5.0):
+    """Send BMW HSFZ UDS ECUReset (0x11 0x01 Hard Reset) to HU_NBT (0x63) directly via ZGW gateway:6801.
+    Works without SSH and even after uninstalling the plugin (never uses QNX /sbin/shutdown)."""
+    log('正在连接车辆网关 %s:6801 发送 HU_NBT 硬重启指令…' % gateway)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((gateway, 6801))
+        # HSFZ frame: length=4 (u32 BE), control=0x0001 (u16 BE), src=0xF4 (tester), dst=0x63 (HU_NBT), UDS 11 01
+        sock.sendall(struct.pack('>IHBBBB', 4, 0x0001, 0xF4, 0x63, 0x11, 0x01))
+        deadline = time.monotonic() + timeout
+        buf = b''
+        got_ack = False
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.2, deadline - time.monotonic()))
+            try:
+                chunk = sock.recv(1024)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= 6:
+                plen, ctrl = struct.unpack('>IH', buf[:6])
+                if len(buf) < 6 + plen:
+                    break
+                payload = buf[6:6 + plen]
+                buf = buf[6 + plen:]
+                if ctrl == 0x0002:
+                    got_ack = True
+                elif ctrl == 0x0001 and len(payload) >= 4 and payload[0] == 0x63 and payload[1] == 0xF4:
+                    uds = payload[2:]
+                    if len(uds) >= 1 and uds[0] == 0x51:
+                        log('HU_NBT 已接受硬重启（0x51），主机正在重启，约 30–40 秒恢复。')
+                        return
+                    if len(uds) >= 3 and uds[0] == 0x7F and uds[1] == 0x11:
+                        raise InstallError('HU_NBT 拒绝重启（NRC 0x%02X），请确认车辆已挂 P 档静止。' % uds[2])
+        if got_ack:
+            log('网关已转发硬重启指令，NBT 主机正在重启（约 30–40 秒恢复）。')
+            return
+        raise InstallError('未收到 HU_NBT 重启响应，请检查点火开关是否打开、ENET 网线是否连接。')
+    except InstallError:
+        raise
+    except OSError as exc:
+        raise InstallError('连接车辆网关 %s:6801 失败：%s' % (gateway, exc))
+    finally:
+        sock.close()
 
 
 def checked_gateway(text):
@@ -532,8 +629,41 @@ def run_gui(args):
         if target:
             start('logs', target)
 
+    def do_reboot():
+        if not messagebox.askyesno(APP_NAME, tr('confirm_reboot')):
+            return
+        host = fields['host'].get().strip() or DEFAULT_HOST
+        try:
+            gateway = checked_gateway(fields['gateway'].get())
+        except InstallError as exc:
+            messagebox.showerror(tr('error'), str(exc))
+            return
+        for widget in widgets:
+            widget.configure(state='disabled')
+        log('--- ' + time.strftime('%H:%M:%S') + ' ' + tr('rebooting'))
+
+        def work():
+            try:
+                gw = gateway
+                if not gw:
+                    log(tr('gateway_searching'))
+                    gw = find_gateway(host)
+                    if not gw:
+                        raise InstallError(tr('gateway_search_none'))
+                    messages.put('\0gateway ' + gw)
+                    log(tr('gateway_search_found') % gw)
+                reboot_via_hsfz(gw, log)
+            except InstallError as exc:
+                log('%s: %s' % (tr('error'), exc))
+            except Exception as exc:
+                log('%s: %s: %s' % (tr('error'), type(exc).__name__, exc))
+            finally:
+                messages.put('\0done')
+
+        threading.Thread(target=work, daemon=True).start()
+
     for column, (key, command) in enumerate([('install', lambda: start('install')), ('uninstall', do_uninstall),
-                                             ('logs', do_logs)]):
+                                             ('logs', do_logs), ('reboot', do_reboot)]):
         button = ttk.Button(buttons, text=tr(key), command=command)
         button.grid(row=0, column=column, padx=(0, 8))
         widgets.append(button)

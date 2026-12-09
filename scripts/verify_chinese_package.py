@@ -11,6 +11,7 @@ import argparse
 
 from package_chinese_release import ROOT, TAG
 import patch_carplay_dyn_gain
+import patch_carplay_usbfast
 import patch_knob_vol3
 import patch_legacy_wheel
 
@@ -47,7 +48,10 @@ def verify_manifest(manifest, read):
         assert disp.startswith(b'#!/bin/sh\n') and b'\r' not in disp
         assert b'NBT_AA_FAVORITE=0' in read('rt/boot.sh')
     if manifest['localization'].get('volume_profile') == 'legacy-b8-dyn':
-        assert hashlib.sha256(read('rt/nbt_carplay')).hexdigest() == patch_carplay_dyn_gain.PATCHED_SHA256
+        want_carplay = (patch_carplay_usbfast.VOL3_USBFAST_SHA256
+                        if manifest['localization'].get('usb_profile') == 'fast'
+                        else patch_carplay_dyn_gain.PATCHED_SHA256)
+        assert hashlib.sha256(read('rt/nbt_carplay')).hexdigest() == want_carplay
         assert read('rt/cluster-off') == b''
         assert read('rt/trip.off') == b''
         assert b'NBT_TRIP=0' in read('rt/boot.sh')
