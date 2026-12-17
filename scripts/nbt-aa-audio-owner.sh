@@ -40,7 +40,7 @@ legacy_command() {
     --send "100e,03,00,$legacy_fkt,6,0,1,0,ffff,$legacy_bytes" \
     >"$R/audio-owner-command.log" 2>&1
   # This CLI exits zero even on MOST errors. Only the matching CM ACK counts.
-  if grep -q "^\[Source\] $1 handle $legacy_handle: done$" "$R/audio-owner-command.log"; then return 0; fi
+  if grep -q "\[Source\] $1 handle $legacy_handle: done$" "$R/audio-owner-command.log"; then return 0; fi
   # A remove may complete even when its ACK is lost. A fresh C03 table without
   # B8 also proves that cleanup is complete; missing/truncated tables do not.
   test "$1" = remove && legacy_table_absent
@@ -153,9 +153,8 @@ legacy_observe_source() {
   while IFS= read -r legacy_line; do
     legacy_log_offset=$((legacy_log_offset + ${#legacy_line} + 1))
     case "$legacy_line" in
-      '[Source] table:'*)
-        legacy_prefix='[Source] table:'
-        legacy_table=${legacy_line#"$legacy_prefix"}
+      *'[Source] table:'*)
+        legacy_table=${legacy_line#*'[Source] table:'}
         legacy_table_seq=$((legacy_table_seq + 1)) ;;
     esac
   done <"$R/audio-owner-events"

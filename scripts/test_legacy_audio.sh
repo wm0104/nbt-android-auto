@@ -464,4 +464,17 @@ cleanup_children
 writer=; service=
 trap - 0
 ok 'simultaneous starts have one owner, survive HUP, and release on TERM'
+fresh_case
+connect_phone
+echo '{"accessory":0}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+legacy_step
+echo '{"accessory":1}' >"$LEGACY_STATE_DIR/nbt-aa-keyposition"
+echo '  512.345 [Source] table: 00 ea 01' >>"$R/knob.log"
+legacy_step
+expect_builds 2
+echo '  520.111 [Source] table: 00 ea 00' >>"$R/knob.log"
+legacy_step
+expect_builds 3
+ok 'timestamped .48 knob.log source table lines trigger wake and B8 loss recovery'
+
 echo "$passes legacy audio lifecycle checks passed"
