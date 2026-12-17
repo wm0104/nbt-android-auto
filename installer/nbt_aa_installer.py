@@ -553,7 +553,7 @@ def _preflight_diag_probe(nbt, host, gateway='', root=''):
         "echo '@SLOT_VER@'; cat /fs/ram3/nbt-aa-slot '%s/slot' '%s/slot-a/version' '%s/slot-b/version' '%s/VERSION' 2>/dev/null; echo ''; "
         "echo '@PLUGIN_LOADED@'; pidin -p HmiMain3D mem 2>/dev/null | grep -q NbtAndroidAuto && echo YES || echo NO; "
         "echo '@NBTAAD@'; (test -d '%s/var/opt/hmi/data/rw/Plugins/NbtAad' -o -d /opt/hmi/ID5/data/ro/Plugins/NbtAad) && echo YES || echo NO; "
-        "echo '@PROCS@'; pidin arg 2>/dev/null | grep -e native_service -e nbt_knob -e audio-owner -e display-owner -e nbt_decoder -e nbt_carplay; "
+        "echo '@PROCS@'; pidin arg 2>/dev/null | grep -e native_service -e nbt_knob -e audio-owner -e display-owner -e nbt_decoder -e nbt_carplay | grep -v grep; "
         "echo '@USB_APPLE@'; usb -v 2>/dev/null | grep -e '0x05ac' -e 'Apple' -e 'iPhone' | sed 10q; "
         "echo '@STATE@'; cat /fs/ram3/nbt-aa-state 2>/dev/null; echo ''; "
         "echo '@HIDDEN@'; test -e /fs/ram3/nbt-aa-hidden && echo YES || echo NO; "
@@ -695,14 +695,14 @@ def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, 
         '',
         '--- 1. 核心进程与环境检查（旋钮 / 声音 / 画面 / 冲突） ---',
     ]
-    has_knob_proc = 'nbt_knob' in overview_text
-    has_ns_proc = 'native_service' in overview_text
-    has_cp_proc = 'nbt_carplay' in overview_text
-    has_dec_proc = 'nbt_decoder' in overview_text
-    has_audio_owner = 'audio-owner' in overview_text
+    has_knob_proc = any('nbt_knob' in ln and 'grep' not in ln for ln in overview_text.splitlines())
+    has_ns_proc = any('native_service' in ln and 'grep' not in ln for ln in overview_text.splitlines())
+    has_cp_proc = any('nbt_carplay' in ln and 'grep' not in ln for ln in overview_text.splitlines())
+    has_dec_proc = any('nbt_decoder' in ln and 'grep' not in ln for ln in overview_text.splitlines())
+    has_audio_owner = any('audio-owner' in ln and 'grep' not in ln for ln in overview_text.splitlines())
     has_nbtaad = 'NbtAad' in overview_text or 'NbtAad' in probe_text
     has_hwfail = 'decoder.hwfail' in overview_text
-    has_plugin_loaded = 'libNbtAndroidAuto.so' in probe_text
+    has_plugin_loaded = 'NbtAndroidAuto.so' in probe_text
     lines.append('HMI 已加载 libNbtAndroidAuto.so: %s' % ('是' if has_plugin_loaded else '否/未检出 (检查编码 REMOTE_HMI 或是否已重启!)'))
     lines.append('native_service 运行中: %s' % ('是' if has_ns_proc else '否 (异常!)'))
     lines.append('nbt_knob 运行中: %s' % ('是' if has_knob_proc else '否 (旋钮/按键失灵关键线索!)'))
@@ -838,9 +838,8 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
 
     sources = []
     for directory in (root + RT_DIR + '/logs', root + RT_DIR + '/logs.prev', root + RT_DIR + '/snapshots'):
-        code, out, _ = nbt.run("ls '%s' 2>/dev/null" % directory, check=False, timeout=15)
-        if code == 0:
-            sources += [directory + '/' + name for name in out.decode('utf-8', 'replace').split()]
+        names = _listing(nbt, directory)
+        sources += [directory + '/' + name for name in names]
 
     # Discover live session logs in RAM (carplay-*.log, aa-*.log, decoder*.log, etc.)
     code, ram_out, _ = nbt.run("ls -t '%s' 2>/dev/null" % ram_rt, check=False, timeout=15)
@@ -921,7 +920,7 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             "echo '=== PLUGIN_DIR ==='; ls -la '%s' 2>/dev/null; "
             "echo '=== All Plugins ==='; ls -la '%s/var/opt/hmi/data/rw/Plugins' /opt/hmi/ID5/data/ro/Plugins 2>/dev/null; "
             "echo '=== RAM dir (incl. decoder flags) ==='; ls -la '%s' 2>/dev/null; "
-            "echo '=== pidin arg (core + audio + MOST/DSI) ==='; pidin arg 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine -e audio-owner -e display-owner -e HmiMain -e most -e MOST -e dsi -e DSI -e zbe -e ZBE -e a2i -e io-audio -e natp -e Audio"
+            "echo '=== pidin arg (core + audio + MOST/DSI) ==='; pidin arg 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine -e audio-owner -e display-owner -e HmiMain -e most -e MOST -e dsi -e DSI -e zbe -e ZBE -e a2i -e io-audio -e natp -e Audio | grep -v grep"
             % (root + RT_DIR, root + RT_DIR, root + RT_DIR, root + PLUGIN_DIR, root, ram_rt)
         )
         _, overview_data, _ = nbt.run(overview_cmd, check=False, timeout=25)
