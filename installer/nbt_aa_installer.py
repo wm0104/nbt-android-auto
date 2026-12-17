@@ -389,9 +389,9 @@ def _file_size(nbt, path):
     return 0
 
 
-def _build_diag_summary(meta, overview_text, knob_text, live_knob_text, record_knob):
+def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, carplay_text, live_knob_text, record_knob):
     lines = [
-        '=== NBT CarPlay / Android Auto 车机诊断体检报告 ===',
+        '=== NBT CarPlay / Android Auto 车机全项诊断体检报告 ===',
         '采集时间: %s' % time.strftime('%Y-%m-%d %H:%M:%S'),
         '已安装版本 (VERSION): %s' % (meta.get('VERSION') or '(缺失)'),
         'MOST 兼容配置 (most-minor): %s' % (meta.get('most-minor') or '(未配置/默认4.4)'),
@@ -401,60 +401,96 @@ def _build_diag_summary(meta, overview_text, knob_text, live_knob_text, record_k
         '当前运行状态 (nbt-aa-state): %s' % (meta.get('nbt-aa-state') or '(未知)'),
         '蓝牙模式 (nbt-cp-bt-mode): %s' % (meta.get('nbt-cp-bt-mode') or '(未知)'),
         '',
-        '--- 核心进程与环境自动检查 ---',
+        '--- 1. 核心进程与环境检查（旋钮 / 声音 / 画面 / 冲突） ---',
     ]
     has_knob_proc = 'nbt_knob' in overview_text
     has_ns_proc = 'native_service' in overview_text
     has_cp_proc = 'nbt_carplay' in overview_text
-    has_nbtaad = 'NbtAad' in overview_text
+    has_dec_proc = 'nbt_decoder' in overview_text
+    has_audio_owner = 'audio-owner' in overview_text
+    has_nbtaad = 'NbtAad' in overview_text or 'NbtAad' in probe_text
+    has_hwfail = 'decoder.hwfail' in overview_text
+    has_plugin_loaded = 'libNbtAndroidAuto.so' in probe_text
+    lines.append('HMI 已加载 libNbtAndroidAuto.so: %s' % ('是' if has_plugin_loaded else '否/未检出 (检查编码 REMOTE_HMI 或是否已重启!)'))
     lines.append('native_service 运行中: %s' % ('是' if has_ns_proc else '否 (异常!)'))
-    lines.append('nbt_knob 运行中: %s' % ('是' if has_knob_proc else '否 (旋钮失灵关键线索!)'))
+    lines.append('nbt_knob 运行中: %s' % ('是' if has_knob_proc else '否 (旋钮/按键失灵关键线索!)'))
+    lines.append('audio-owner.sh 运行中: %s' % ('是' if has_audio_owner else '否 (B8 自动音源未跑!)'))
+    lines.append('nbt_decoder 运行中: %s' % ('是' if has_dec_proc else '否'))
     lines.append('nbt_carplay 运行中: %s' % ('是' if has_cp_proc else '否 (未插手机或未启动)'))
+    lines.append('硬解失败标记 (decoder.hwfail): %s' % ('是 (画面黑屏线索!)' if has_hwfail else '否'))
     lines.append('检测到 NbtAad 插件冲突: %s' % ('是 (可能冲突!)' if has_nbtaad else '否'))
-    lines.append('knob.log 大小: %d 字节' % len(knob_text.encode('utf-8', 'replace')))
+    lines.append('knob.log 大小: %d 字节 | audio-owner.log: %d 字节 | carplay 最新日志: %d 字节'
+                 % (len(knob_text.encode('utf-8', 'replace')),
+                    len(audio_text.encode('utf-8', 'replace')),
+                    len(carplay_text.encode('utf-8', 'replace'))))
 
     knob_low = knob_text.lower()
+    cp_low = carplay_text.lower()
     hints = []
+    if not has_plugin_loaded:
+        hints.append('[!] HmiMain3D 内存未见 libNbtAndroidAuto.so：请确认已重启车机，且车机已开通 REMOTE_HMI / CONNECTED_DRIVE 编码。')
     if not has_knob_proc:
-        hints.append('[!] 进程表里未发现 nbt_knob，请重点查看 boot.log / native.log / knob.log 开头是否启动崩溃或缺库。')
+        hints.append('[!] 进程表里未发现 nbt_knob：请重点看 nbt-aa-boot.log / native.log / system_probe.txt(--probe) 是否缺库或崩溃。')
     if not knob_text.strip():
-        hints.append('[!] knob.log 为空或不存在，说明 nbt_knob 未成功启动或尚未产生任何输出。')
+        hints.append('[!] knob.log 为空或不存在：nbt_knob 未成功启动或无任何总线输出。')
     for kw, msg in [
         ('could not load library', '[!] 发现动态库加载失败 (ldd/so 缺失)。'),
-        ('attach', '[?] knob.log 包含 attach 记录，请核对 MOST 版本 (4.2 vs 4.4) 是否握手成功。'),
+        ('attach', '[?] knob.log 包含 attach 记录：请核对 MOST 版本 (4.2 vs 4.4) 是否握手成功。'),
         ('failed', '[?] knob.log 出现 failed 字样，请查看下方摘录。'),
         ('error', '[?] knob.log 出现 error 字样，请查看下方摘录。'),
         ('timeout', '[?] knob.log 出现 timeout，可能是 MOST/DSI 接口版本不匹配。'),
     ]:
         if kw in knob_low:
             hints.append(msg)
+    if 'dropped' in cp_low or 'broken pipe' in cp_low or 'a2i' in cp_low:
+        hints.append('[?] carplay 最新日志包含 audio/a2i/dropped/pipe 记录，请查看下方音频与画面摘录。')
+    if has_hwfail:
+        hints.append('[!] 存在 decoder.hwfail：车机硬件视频解码器报错，请检查分辨率与 carplay/decoder 日志。')
     if record_knob:
         live_lines = [ln for ln in live_knob_text.splitlines() if ln.strip()]
         lines.append('15 秒现场旋钮/按键录制: 已执行，knob.log 新增 %d 行' % len(live_lines))
         if len(live_lines) == 0:
-            hints.append('[!] 15 秒现场操作期间 knob.log 新增 0 行：说明 nbt_knob 未收到任何旋钮/按键消息（常见于 MOST 版本不对、实例号不同或进程未连上总线）。')
+            hints.append('[!] 15 秒现场操作期间 knob.log 新增 0 行：说明 nbt_knob 未收到任何旋钮/按键消息（常见于 MOST 版本不对、实例号不同或未连上总线）。')
         else:
             hints.append('[OK] 15 秒现场操作期间 knob.log 收到 %d 行新记录，请查看 live_knob_test.txt 分析按键码。' % len(live_lines))
     else:
         lines.append('15 秒现场旋钮/按键录制: 未执行（仅静态抓取）')
 
     lines.append('')
-    lines.append('--- 自动初判线索 ---')
-    lines.extend(hints or ['未发现明显启动报错，请结合 knob.log 与 system_probe.txt 进一步分析。'])
+    lines.append('--- 2. 自动初判线索 ---')
+    lines.extend(hints or ['未发现明显启动报错，请结合 knob.log / audio-owner.log / system_probe.txt 进一步分析。'])
 
     if knob_text.strip():
         k_lines = knob_text.splitlines()
+        src_lines = [ln for ln in k_lines if '[Source]' in ln or 'MOST' in ln or 'most' in ln or 'attach' in ln.lower()]
         lines.append('')
-        lines.append('--- knob.log 开头 40 行（启动与 MOST/DSI 握手） ---')
+        lines.append('--- 3. knob.log 开头 40 行（启动与 MOST/DSI 握手） ---')
         lines.extend(k_lines[:40])
+        if src_lines:
+            lines.append('')
+            lines.append('--- 4. knob.log 音源/MOST 关键行（最多 30 行，看真实音源号 B8/F3/F6） ---')
+            lines.extend(src_lines[-30:])
         if len(k_lines) > 40:
             lines.append('')
-            lines.append('--- knob.log 末尾 40 行（最新状态） ---')
-            lines.extend(k_lines[-40:])
+            lines.append('--- 5. knob.log 末尾 30 行 ---')
+            lines.extend(k_lines[-30:])
+
+    if audio_text.strip():
+        lines.append('')
+        lines.append('--- 6. audio-owner.log 末尾 30 行（排查没声音 / B8 音源） ---')
+        lines.extend(audio_text.splitlines()[-30:])
+
+    if carplay_text.strip():
+        cp_key = [ln for ln in carplay_text.splitlines()
+                  if any(k in ln.lower() for k in ('audio', 'a2i', 'input_', 'drop', 'hw', '1280', 'error', 'fail', 'pipe', 'usb', 'keyframe'))]
+        if cp_key:
+            lines.append('')
+            lines.append('--- 7. 最新 carplay 日志音频/画面/USB 关键行（最多 40 行） ---')
+            lines.extend(cp_key[-40:])
 
     if record_knob and live_knob_text.strip():
         lines.append('')
-        lines.append('--- 15 秒现场录制 knob.log 新增内容（最多 60 行） ---')
+        lines.append('--- 8. 15 秒现场录制 knob.log 新增内容（最多 60 行） ---')
         lines.extend(live_knob_text.splitlines()[:60])
 
     return '\n'.join(lines) + '\n'
@@ -529,6 +565,8 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
     count = 0
     meta = {}
     knob_text = ''
+    audio_text = ''
+    carplay_text = ''
     with zipfile.ZipFile(target_zip, 'w', zipfile.ZIP_DEFLATED) as archive:
         for path in sources:
             code, data, _ = nbt.run("cat '%s' 2>/dev/null" % path, check=False, timeout=20)
@@ -540,14 +578,18 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
                     meta[base] = data.decode('utf-8', 'replace').strip()
                 if path == knob_log_path:
                     knob_text = data.decode('utf-8', 'replace')
+                elif path == ram_rt + '/audio-owner.log':
+                    audio_text = data.decode('utf-8', 'replace')
+                elif not carplay_text and base.startswith('carplay-') and base.endswith('.log'):
+                    carplay_text = data.decode('utf-8', 'replace')
 
         overview_cmd = (
             "echo '=== uname ==='; uname -a; "
             "echo '=== RT_DIR ==='; ls -la '%s' 2>/dev/null; "
             "echo '=== PLUGIN_DIR ==='; ls -la '%s' 2>/dev/null; "
             "echo '=== All Plugins ==='; ls -la '%s/var/opt/hmi/data/rw/Plugins' /opt/hmi/ID5/data/ro/Plugins 2>/dev/null; "
-            "echo '=== RAM dir ==='; ls -la '%s' 2>/dev/null; "
-            "echo '=== pidin arg ==='; pidin arg 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine -e audio-owner -e display-owner -e HmiMain -e most -e MOST -e dsi -e DSI -e zbe -e ZBE"
+            "echo '=== RAM dir (incl. decoder flags) ==='; ls -la '%s' 2>/dev/null; "
+            "echo '=== pidin arg (core + audio + MOST/DSI) ==='; pidin arg 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine -e audio-owner -e display-owner -e HmiMain -e most -e MOST -e dsi -e DSI -e zbe -e ZBE -e a2i -e io-audio -e natp -e Audio"
             % (root + RT_DIR, root + PLUGIN_DIR, root, ram_rt)
         )
         _, overview_data, _ = nbt.run(overview_cmd, check=False, timeout=25)
@@ -558,20 +600,29 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             "echo '=== NBT Hardware / Firmware Manifests ==='; "
             "ls -la /fs/sda0/info/manifest_*.xml 2>/dev/null; "
             "grep -e 'NBT' -e 'version' -e 'Version' -e 'SW' /fs/sda0/info/manifest_*.xml 2>/dev/null | sed 40q; "
+            "echo '=== HmiMain3D loaded plugins ==='; "
+            "pidin -p HmiMain3D mem 2>/dev/null | grep -e NbtAndroidAuto -e NbtAad -e NbtCarPlay -e NbtSport; "
             "echo '=== DSI & MOST Libraries ==='; "
             "ls -la /opt/sys/lib/libsys_dsi* /opt/sys/lib/libmost* /usr/lib/libdsi* /lib/libmost* 2>/dev/null; "
+            "echo '=== nbt_knob --probe (read-only DSI symbol check) ==='; "
+            "if test -x '%s/nbt_knob'; then LD_LIBRARY_PATH=/opt/sys/lib:/lib:/usr/lib '%s/nbt_knob' --probe 2>&1; "
+            "elif test -x '%s/nbt_knob'; then LD_LIBRARY_PATH=/opt/sys/lib:/lib:/usr/lib '%s/nbt_knob' --probe 2>&1; else echo 'nbt_knob missing'; fi; "
+            "echo '=== Audio devices (/dev/a2i /dev/snd /fs/ram3/nbt-cp-*) ==='; "
+            "ls -la /dev/a2i* /dev/snd* /dev/audio* /fs/ram3/nbt-cp-* 2>/dev/null; "
+            "echo '=== USB devices (Apple / iPhone / CarPlay) ==='; "
+            "usb -v 2>/dev/null | grep -e 'Device Address' -e 'Vendor' -e 'Product' -e 'Class' -e 'Apple' -e 'iPhone' | sed 60q; "
             "echo '=== /dev/shmem (nbt/most/dsi) ==='; "
             "ls -la /dev/shmem 2>/dev/null | grep -e nbt -e most -e dsi -e cp -e aa; "
             "echo '=== nbt_knob binary info ==='; "
             "ls -la '%s/nbt_knob' '%s/nbt_knob' 2>/dev/null; cksum '%s/nbt_knob' '%s/nbt_knob' 2>/dev/null"
-            % (root + RT_DIR, ram_rt, root + RT_DIR, ram_rt)
+            % (ram_rt, ram_rt, root + RT_DIR, root + RT_DIR, root + RT_DIR, ram_rt, root + RT_DIR, ram_rt)
         )
         _, probe_data, _ = nbt.run(probe_cmd, check=False, timeout=25)
         archive.writestr('system_probe.txt', probe_data)
         count += 1
 
         slog_cmd = (
-            "sloginfo 2>/dev/null | grep -e nbt -e NBT -e most -e MOST -e dsi -e DSI -e ZBE -e Knob -e DisplayManager -e Audio -e udio | tail -100"
+            "sloginfo 2>/dev/null | grep -e nbt -e NBT -e most -e MOST -e dsi -e DSI -e ZBE -e Knob -e DisplayManager -e Audio -e udio -e a2i -e A2I | tail -120"
         )
         _, slog_data, _ = nbt.run(slog_cmd, check=False, timeout=25)
         if slog_data:
@@ -592,7 +643,10 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
         summary_text = _build_diag_summary(
             meta,
             overview_data.decode('utf-8', 'replace'),
+            probe_data.decode('utf-8', 'replace'),
             knob_text,
+            audio_text,
+            carplay_text,
             live_knob_text,
             record_knob,
         )
