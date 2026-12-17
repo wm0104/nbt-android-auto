@@ -665,8 +665,26 @@ def _format_four_layer_verdict(st, live_knob_lines=None, record_knob=False):
     return out
 
 
+def _safe_run(nbt, cmd, timeout=25):
+    try:
+        return nbt.run(cmd, check=False, timeout=timeout)
+    except Exception as exc:
+        return -1, b'', str(exc).encode('utf-8', 'replace')
+
+
+def _read_delta_fast(nbt, path, before_bytes):
+    """Read only newly appended bytes after before_bytes using 4KB dd skip (fast even on huge QNX logs)."""
+    block = 4096
+    skip_blocks = before_bytes // block
+    rem = before_bytes % block
+    code, data, _ = _safe_run(nbt, "dd if='%s' bs=%d skip=%d 2>/dev/null" % (path, block, skip_blocks), timeout=20)
+    if code == 0 and len(data) > rem:
+        return data[rem:]
+    return b''
+
+
 def _file_size(nbt, path):
-    code, out, _ = nbt.run("wc -c < '%s' 2>/dev/null" % path, check=False, timeout=15)
+    code, out, _ = _safe_run(nbt, "wc -c < '%s' 2>/dev/null" % path, timeout=15)
     if code == 0:
         tok = out.decode('ascii', 'replace').strip().split()
         if tok and tok[0].isdigit():
@@ -829,12 +847,8 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             log('    录制中，剩余约 %d 秒...' % remain)
             time.sleep(min(3, remain))
         log('现场录制结束，正在抓取全量诊断日志与车机环境信息...')
-        _, full_knob_after, _ = nbt.run("cat '%s' 2>/dev/null" % knob_log_path, check=False, timeout=20)
-        if len(full_knob_after) > before_knob:
-            live_knob_bytes = full_knob_after[before_knob:]
-        _, full_native_after, _ = nbt.run("cat '%s' 2>/dev/null" % (ram_rt + '/native.log'), check=False, timeout=20)
-        if len(full_native_after) > before_native:
-            live_native_bytes = full_native_after[before_native:]
+        live_knob_bytes = _read_delta_fast(nbt, knob_log_path, before_knob)
+        live_native_bytes = _read_delta_fast(nbt, ram_rt + '/native.log', before_native)
 
     sources = []
     for directory in (root + RT_DIR + '/logs', root + RT_DIR + '/logs.prev', root + RT_DIR + '/snapshots'):
@@ -887,7 +901,7 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
     carplay_text = ''
     with zipfile.ZipFile(target_zip, 'w', zipfile.ZIP_DEFLATED) as archive:
         for path in sources:
-            code, data, _ = nbt.run("cat '%s' 2>/dev/null" % path, check=False, timeout=20)
+            code, data, _ = _safe_run(nbt, "cat '%s' 2>/dev/null" % path, timeout=20)
             if code == 0 and (data or path.endswith(('cluster-off', 'trip.off', 'disabled'))):
                 archive.writestr(path.lstrip('/'), data)
                 count += 1
@@ -901,12 +915,16 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
                 elif not carplay_text and base.startswith('carplay-') and base.endswith('.log'):
                     carplay_text = data.decode('utf-8', 'replace')
 
-        # Save knob.log head (startup MOST/DSI handshake) + tail (up to 4000 lines, safe for huge logs)
-        _, knob_head_data, _ = nbt.run("sed 200q '%s' 2>/dev/null" % knob_log_path, check=False, timeout=20)
+        # Save knob.log head (startup MOST/DSI handshake) + tail (fast, never aborts zip on timeout)
+        _, knob_head_data, _ = _safe_run(nbt, "sed 200q '%s' 2>/dev/null" % knob_log_path, timeout=20)
         if knob_head_data:
             archive.writestr('knob-head.log', knob_head_data)
             count += 1
-        _, knob_tail_data, _ = nbt.run("tail -4000 '%s' 2>/dev/null" % knob_log_path, check=False, timeout=25)
+        knob_sz = _file_size(nbt, knob_log_path)
+        if knob_sz > 262144:
+            knob_tail_data = _read_delta_fast(nbt, knob_log_path, knob_sz - 262144)
+        else:
+            _, knob_tail_data, _ = _safe_run(nbt, "tail -1500 '%s' 2>/dev/null" % knob_log_path, timeout=25)
         if knob_tail_data:
             archive.writestr(knob_log_path.lstrip('/'), knob_tail_data)
             count += 1
@@ -923,8 +941,8 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             "echo '=== pidin arg (core + audio + MOST/DSI) ==='; pidin arg 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine -e audio-owner -e display-owner -e HmiMain -e most -e MOST -e dsi -e DSI -e zbe -e ZBE -e a2i -e io-audio -e natp -e Audio | grep -v grep"
             % (root + RT_DIR, root + RT_DIR, root + RT_DIR, root + PLUGIN_DIR, root, ram_rt)
         )
-        _, overview_data, _ = nbt.run(overview_cmd, check=False, timeout=25)
-        archive.writestr('overview.txt', overview_data)
+        _, overview_data, _ = _safe_run(nbt, overview_cmd, timeout=25)
+        archive.writestr('overview.txt', overview_data or b'(overview timeout)\n')
         count += 1
 
         probe_cmd = (
@@ -948,12 +966,12 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             "ls -la '%s/nbt_knob' '%s/nbt_knob' 2>/dev/null; cksum '%s/nbt_knob' '%s/nbt_knob' 2>/dev/null"
             % (ram_rt, ram_rt, root + RT_DIR, root + RT_DIR, root + RT_DIR, ram_rt, root + RT_DIR, ram_rt)
         )
-        _, probe_data, _ = nbt.run(probe_cmd, check=False, timeout=25)
-        archive.writestr('system_probe.txt', probe_data)
+        _, probe_data, _ = _safe_run(nbt, probe_cmd, timeout=25)
+        archive.writestr('system_probe.txt', probe_data or b'(system_probe timeout)\n')
         count += 1
 
         # Save full unfiltered sloginfo tail (3000 lines, captures io-usb, camera, MOST, audio, etc.)
-        _, slog_full_data, _ = nbt.run("sloginfo 2>/dev/null | tail -3000", check=False, timeout=25)
+        _, slog_full_data, _ = _safe_run(nbt, "sloginfo 2>/dev/null | tail -3000", timeout=25)
         if slog_full_data:
             archive.writestr('slog.txt', slog_full_data)
             count += 1
