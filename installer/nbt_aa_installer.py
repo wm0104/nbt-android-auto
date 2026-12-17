@@ -43,9 +43,37 @@ RT_DIR = '/var/opt/hmi/data/rw/NbtAndroidAutoRT'
 PLUGIN_DIR = '/var/opt/hmi/data/rw/Plugins/NbtAndroidAuto'
 
 
-def payload_dir():
+SLOT_FILE = RT_DIR + '/slot'
+SLOT_MARK = 'installing'
+SLOT_PROVEN = 'proven'
+SLOT_LINK = '/fs/ram3/nbt-aa-slot'
+SLOT_INFO = '/fs/ram3/nbt-aa-slot-info'
+
+
+def payload_dir(name='payload'):
     base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
-    return base / 'payload'
+    return base / name
+
+
+def default_password():
+    """Optional build-time local default password (ignored by git, never committed publicly)."""
+    p = payload_dir('payload') / '.default_pwd'
+    try:
+        if p.is_file():
+            return p.read_text(encoding='utf-8').strip()
+    except OSError:
+        pass
+    return ''
+
+
+def available_profiles():
+    """Return list of (payload_name, display_label) bundled in this installer."""
+    profiles = []
+    if (payload_dir('payload') / 'manifest.json').is_file():
+        profiles.append(('payload', '早期 001 老 NBT 兼容中文版（2026.12.04 极速稳定，推荐）'))
+    if (payload_dir('payload_upstream') / 'manifest.json').is_file():
+        profiles.append(('payload_upstream', '上游最新 A/B 槽位汉化版（2026.12.14.48，新音质/中控切歌）'))
+    return profiles
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -197,8 +225,8 @@ def installed_sums(nbt, targets):
     return sums
 
 
-def load_manifest():
-    directory = payload_dir()
+def load_manifest(payload_name='payload'):
+    directory = payload_dir(payload_name)
     manifest_path = directory / 'manifest.json'
     if not manifest_path.exists():
         raise InstallError('缺少安装文件：' + str(manifest_path))
@@ -269,11 +297,127 @@ def find_gateway(nbt_host, timeout=3.0):
     return None
 
 
-def install(nbt, log, root='', force=False, gateway=''):
-    manifest = load_manifest()
-    log('安装包 %s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
+def _listing(nbt, folder):
+    _, out, _ = nbt.run("ls '%s' 2>/dev/null" % folder, check=False)
+    return [n for n in out.decode('utf-8', 'replace').split() if n not in ('.', '..') and '/' not in n]
+
+
+def _slot_state(nbt, root=''):
+    running = None
+    if not root:
+        code, out, _ = nbt.run("cat '%s' 2>/dev/null" % SLOT_INFO, check=False)
+        if code == 0:
+            for line in out.decode('utf-8', 'replace').splitlines():
+                if line.startswith('running='):
+                    v = line.split('=', 1)[1].strip().lower()
+                    if v in ('a', 'b'):
+                        running = v
+    code, out, _ = nbt.run("cat '%s' 2>/dev/null" % (root + SLOT_FILE), check=False)
+    selected = 'b' if code == 0 and out.decode('utf-8', 'replace').strip().lower().startswith('b') else 'a'
+    return running, selected
+
+
+def _install_plugin_folder_atomic(nbt, log, root, entries, force):
+    folder = root + PLUGIN_DIR
+    names = sorted(e['path'].split('/')[-1] for e in entries)
+    present = _listing(nbt, folder)
+    sums = {} if force else installed_sums(nbt, [e['path'] for e in entries])
+    if sorted(present) == names and all(
+            sums.get(e['path']) == (posix_cksum(e['data']), len(e['data'])) for e in entries):
+        for name in names:
+            log('  已一致  %-46s' % name)
+        return
+    staging, old = root + RT_DIR + '/plugin.new', root + RT_DIR + '/plugin.old'
+    nbt.run("rm -rf '%s' '%s' && mkdir -p '%s'" % (staging, old, staging))
+    for entry in entries:
+        name = entry['path'].split('/')[-1]
+        log('  写入    %-46s %8d 字节' % (name, len(entry['data'])))
+        nbt.put(entry['data'], staging + '/' + name, entry['mode'])
+    nbt.run("(test ! -d '%s' || mv '%s' '%s') && mv '%s' '%s' && rm -rf '%s'" % (folder, folder, old, staging, folder, old))
+    log('  %s：已原子更新插件加载器与清单' % PLUGIN_DIR)
+
+
+def _install_slots(nbt, log, manifest, root='', force=False, gateway=''):
+    log('安装包（上游 A/B 槽位汉化版）%s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
     preflight(nbt, log, root)
     nbt.run("chmod 700 '%s'" % (root + RT_DIR))
+    running, selected = _slot_state(nbt, root)
+    target = 'b' if running == 'a' else 'a' if running == 'b' else selected
+    log('目标槽位：槽位 %s（当前运行：%s）' % (target.upper(), ('槽位 ' + running.upper()) if running else '非槽位/老版'))
+    slot_dir = '%s%s/slot-%s' % (root, RT_DIR, target)
+    plugin, rest = [], []
+    for entry in manifest['files']:
+        entry = dict(entry, path=root + entry['target'].replace('{slot}', '%s/slot-%s' % (RT_DIR, target)))
+        (plugin if entry['path'].startswith(root + PLUGIN_DIR + '/') else rest).append(entry)
+
+    nbt.run("mkdir -p '%s' && touch '%s/%s' && rm -f '%s/%s'" % (slot_dir, slot_dir, SLOT_MARK, slot_dir, SLOT_PROVEN))
+    for directory in sorted({e['path'].rsplit('/', 1)[0] for e in rest}):
+        nbt.run("mkdir -p '%s'" % directory)
+    sums = {} if force else installed_sums(nbt, [e['path'] for e in rest])
+    skipped = 0
+    for entry in rest:
+        name = entry['path'].split('/')[-1]
+        if sums.get(entry['path']) == (posix_cksum(entry['data']), len(entry['data'])):
+            nbt.run("chmod %s '%s'" % (entry['mode'], entry['path']))
+            log('  已一致  %-46s %8d 字节' % (name, len(entry['data'])))
+            skipped += 1
+            continue
+        log('  写入    %-46s %8d 字节' % (name, len(entry['data'])))
+        nbt.put(entry['data'], entry['path'], entry['mode'])
+    log('  %d / %d 个文件内容一致，已跳过重复写入' % (skipped, len(rest)))
+
+    keep = {e['path'].split('/')[-1] for e in rest if e['path'].startswith(slot_dir + '/')} | {SLOT_MARK, 'version'}
+    for name in _listing(nbt, slot_dir):
+        if name not in keep:
+            nbt.run("rm -rf '%s/%s'" % (slot_dir, name), check=False)
+
+    nbt.put(('%s\n' % manifest.get('version', '?')).encode('ascii'), slot_dir + '/version', '644')
+    nbt.run("rm -f '%s/%s'" % (slot_dir, SLOT_MARK))
+    nbt.put((target + '\n').encode('ascii'), root + SLOT_FILE, '644')
+    log('槽位 %s 写入并校验完成。' % target.upper())
+
+    _install_plugin_folder_atomic(nbt, log, root, plugin, force)
+
+    # Clean up legacy single-folder runtime files when switching from old layout (keep gateway/logs/settings)
+    legacy_names = sorted({e['path'].split('/')[-1] for e in rest if e['path'].startswith(slot_dir + '/')}
+                          | {'VERSION', 'audio-owner.sh', 'display-owner.sh', 'most-minor', 'audio-profile',
+                             'wheel-controls', 'display-profile'})
+    nbt.run("cd '%s' && rm -f %s" % (root + RT_DIR, ' '.join("'%s'" % n for n in legacy_names)), check=False)
+    if not root:
+        nbt.run("rm -f '%s/%s'" % (SLOT_LINK, SLOT_MARK), check=False)
+    dpi = root + RT_DIR + '/vid.dpi'
+    nbt.run("test -f '%s' || echo 100 > '%s'" % (dpi, dpi))
+    nbt.run("rm -f '%s/disabled'" % (root + RT_DIR))
+    if gateway and not root:
+        nbt.put((gateway + '\n').encode('ascii'), RT_DIR + '/gateway', '644')
+        log(tr('gateway_stored') % gateway)
+    _, out, _ = nbt.run("ls -l '%s' '%s' '%s'" % (root + RT_DIR, slot_dir, root + PLUGIN_DIR), check=False)
+    log(out.decode('utf-8', 'replace').rstrip())
+    log(tr('done_install'))
+
+
+def install(nbt, log, root='', force=False, gateway='', payload_name='payload'):
+    manifest = load_manifest(payload_name)
+    if manifest.get('layout') == 'slots':
+        _install_slots(nbt, log, manifest, root=root, force=force, gateway=gateway)
+        return
+
+    log('安装包（早期 001 老 NBT 兼容版）%s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
+    preflight(nbt, log, root)
+    nbt.run("chmod 700 '%s'" % (root + RT_DIR))
+
+    # If switching back from upstream A/B slots to legacy single-folder layout, clean slot artifacts first
+    has_slots = nbt.run("test -d '%s/slot-a' -o -d '%s/slot-b' -o -f '%s/slot'"
+                        % (root + RT_DIR, root + RT_DIR, root + RT_DIR), check=False)[0] == 0
+    if has_slots:
+        log('检测到车机之前安装过上游 A/B 槽位版，正在自动清理槽位残留（保留网关与个人设置）...')
+        if not root:
+            nbt.run('slay -f -Q -s TERM native_service nbt_cluster 2>/dev/null', check=False)
+            nbt.run("rm -rf '%s' '%s'" % (SLOT_LINK, SLOT_INFO), check=False)
+        nbt.run("rm -rf '%s/slot-a' '%s/slot-b' '%s/slot' '%s'"
+                % (root + RT_DIR, root + RT_DIR, root + RT_DIR, root + PLUGIN_DIR), check=False)
+        nbt.run("mkdir -p '%s'" % (root + PLUGIN_DIR))
+
     # the manifest of the plugin goes last: the HMI must never see a half package
     files = sorted(manifest['files'], key=lambda e: e['target'].endswith('.manifest'))
     for directory in sorted({(root + e['target']).rsplit('/', 1)[0] for e in files}):
@@ -967,7 +1111,7 @@ def run_gui(args):
     ttk.Label(frame, text=tr('intro'), wraplength=600).grid(row=0, column=0, columnspan=4, sticky='w', pady=(0, 10))
     fields = {}
     for row, (key, default, show) in enumerate([('host', args.host, ''), ('port', str(args.port), ''),
-                                                 ('user', args.user, ''), ('password', '', '*')], start=1):
+                                                 ('user', args.user, ''), ('password', default_password(), '*')], start=1):
         ttk.Label(frame, text=tr(key)).grid(row=row, column=0, sticky='w', pady=2)
         var = tk.StringVar(value=default)
         ttk.Entry(frame, textvariable=var, show=show, width=32).grid(row=row, column=1, sticky='w', pady=2)
@@ -976,14 +1120,23 @@ def run_gui(args):
     ttk.Label(frame, text=tr('gateway')).grid(row=5, column=0, sticky='w', pady=2)
     fields['gateway'] = tk.StringVar(value=args.gateway)
     ttk.Entry(frame, textvariable=fields['gateway'], width=32).grid(row=5, column=1, sticky='w', pady=2)
+
+    profiles = available_profiles()
+    profile_map = {label: pname for pname, label in profiles}
+    ttk.Label(frame, text='选择刷入版本').grid(row=6, column=0, sticky='w', pady=2)
+    fields['profile'] = tk.StringVar(value=profiles[0][1] if profiles else '')
+    profile_combo = ttk.Combobox(frame, textvariable=fields['profile'],
+                                 values=[label for _, label in profiles], state='readonly', width=48)
+    profile_combo.grid(row=6, column=1, columnspan=3, sticky='w', pady=2)
+
     buttons = ttk.Frame(frame)
-    buttons.grid(row=6, column=0, columnspan=4, sticky='w', pady=10)
+    buttons.grid(row=7, column=0, columnspan=4, sticky='w', pady=10)
     output = scrolledtext.ScrolledText(frame, height=16, state='disabled', font=('Courier', 9))
-    output.grid(row=7, column=0, columnspan=4, sticky='nsew')
-    frame.rowconfigure(7, weight=1)
+    output.grid(row=8, column=0, columnspan=4, sticky='nsew')
+    frame.rowconfigure(8, weight=1)
     frame.columnconfigure(3, weight=1)
     messages = queue.Queue()
-    widgets = []
+    widgets = [profile_combo]
 
     def log(text):
         messages.put(str(text))
@@ -1048,7 +1201,7 @@ def run_gui(args):
                     save_logs(nbt, log, target_zip, args.root, record_knob=record_knob,
                               host=host, gateway=gateway, ask_no_iphone=ask_no_iphone_ui)
                 elif action == 'install':
-                    install(nbt, log, args.root, gateway=gateway)
+                    install(nbt, log, args.root, gateway=gateway, payload_name=extra or 'payload')
                 else:
                     uninstall(nbt, log, args.root)
             except InstallError as exc:
@@ -1136,7 +1289,22 @@ def run_gui(args):
 
         threading.Thread(target=work, daemon=True).start()
 
-    for column, (key, command) in enumerate([('install', lambda: start('install')), ('uninstall', do_uninstall),
+    def do_install():
+        chosen = profile_map.get(fields['profile'].get(), 'payload')
+        if chosen == 'payload_upstream':
+            ok = messagebox.askyesno(
+                APP_NAME,
+                '即将刷入【上游最新 2026.12.14.48 A/B 槽位汉化版】。\n\n'
+                '• 会自动清理老版残留并保留网关配置；\n'
+                '• 该版本尚未在早期 001 老 NBT 实车验证，如遇无声音或旋钮失灵，'
+                '可随时切换回「早期 001 老 NBT 兼容中文版」重新刷入恢复。\n\n'
+                '确定继续安装吗？'
+            )
+            if not ok:
+                return
+        start('install', chosen)
+
+    for column, (key, command) in enumerate([('install', do_install), ('uninstall', do_uninstall),
                                              ('logs', do_logs), ('reboot', do_reboot)]):
         button = ttk.Button(buttons, text=tr(key), command=command)
         button.grid(row=0, column=column, padx=(0, 8))

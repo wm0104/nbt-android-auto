@@ -25,6 +25,7 @@ venv/
 
 # Installer build output (payload and apps are release assets, not source)
 /installer/payload/
+/installer/payload_upstream/
 /installer/dist/
 /installer/build/
 *.spec
