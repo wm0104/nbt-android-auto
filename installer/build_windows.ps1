@@ -11,6 +11,7 @@ try {
         $addArgs += @('--add-data', "$PSScriptRoot\payload_upstream;payload_upstream")
     }
     & $Python -m PyInstaller --noconfirm --clean --onefile --windowed --name NBT-AndroidAuto-Installer `
+        --paths "$PSScriptRoot\..\scripts" --hidden-import patch_upstream48_carplay --hidden-import patch_upstream48_knob `
         @addArgs --distpath dist --workpath build --specpath build "$PSScriptRoot\nbt_aa_installer.py"
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed' }
     Get-Item dist\NBT-AndroidAuto-Installer.exe | Select-Object Name, Length

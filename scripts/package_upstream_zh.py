@@ -300,20 +300,61 @@ def localize_upstream(archive_path: Path, out_dir: Path):
         raise SystemExit('Duplicate ID in patched upstream XML')
     xml_path.write_bytes(xml_bytes)
 
-    # 2. Patch slot/boot.sh: read $P/most-minor dynamically (supports both MOST 4.2 old NBT and MOST 4.4 newer NBT)
+    # 2. Patch slot/boot.sh: dynamic MOST 4.2/4.4 + opt-in legacy B8 / wheel / auto-display hooks
+    # Zero effect on newer NBT head units when legacy config files are absent.
     boot_path = out_dir / 'slot/boot.sh'
     boot_str = boot_path.read_text(encoding='utf-8').replace('\r\n', '\n')
     assert 'exec >> $LOG 2>&1\n' in boot_str
-    most_hook = (
+    assert 'echo "native_service started pid=$!"\n' in boot_str
+    env_hooks = (
         'exec >> $LOG 2>&1\n'
         'if test -f $P/most-minor; then\n'
         '  MOST_MINOR=`sed 1q $P/most-minor`\n'
         '  case "$MOST_MINOR" in \'\'|*[!0-9]*) ;; *) export NBT_MOST_MINOR="$MOST_MINOR" ;; esac\n'
         'fi\n'
+        'LEGACY_AUDIO=\n'
+        'if test -f "$P/audio-owner.sh"; then\n'
+        '  if . "$P/audio-owner.sh" --environment; then LEGACY_AUDIO=1; fi\n'
+        'fi\n'
+        'if test -r "$P/wheel-controls" && test "$(sed 1q "$P/wheel-controls")" = prev-first; then\n'
+        '  export NBT_WHEEL_AUX_ONLY=0 NBT_WHEEL_LAYOUT=prev-first\n'
+        'fi\n'
+        'AUTO_DISPLAY=\n'
+        'if test -f "$P/display-owner.sh" && test "$(cat "$P/display-profile" 2>/dev/null)" = connect; then\n'
+        '  export NBT_AA_FAVORITE=0\n'
+        '  AUTO_DISPLAY=1\n'
+        'fi\n'
+    )
+    run_hooks = (
+        'echo "native_service started pid=$!"\n'
+        'if test "$LEGACY_AUDIO" = 1; then\n'
+        '  if cp "$P/audio-owner.sh" "$R/audio-owner.sh" && chmod 700 "$R/audio-owner.sh"; then\n'
+        '    on -d -s sh "$R/audio-owner.sh" --run </dev/null >>"$R/audio-owner.log" 2>&1\n'
+        '    echo "legacy audio companion started"\n'
+        '  fi\n'
+        'fi\n'
+        'if test "$AUTO_DISPLAY" = 1; then\n'
+        '  if cp "$P/display-owner.sh" "$R/display-owner.sh" && chmod 700 "$R/display-owner.sh"; then\n'
+        '    on -d -s sh "$R/display-owner.sh" --run </dev/null >>"$R/display-owner.log" 2>&1\n'
+        '    echo "automatic CarPlay display companion started"\n'
+        '  fi\n'
+        'fi\n'
     )
     if 'NBT_MOST_MINOR' not in boot_str:
-        boot_str = boot_str.replace('exec >> $LOG 2>&1\n', most_hook, 1)
+        boot_str = boot_str.replace('exec >> $LOG 2>&1\n', env_hooks, 1)
+    if 'legacy audio companion started' not in boot_str:
+        boot_str = boot_str.replace('echo "native_service started pid=$!"\n', run_hooks, 1)
     boot_path.write_bytes(boot_str.encode('utf-8'))
+
+    # 2b. Bundle verified opt-in legacy companion scripts (installed only when selected by user)
+    compat_dir = out_dir / 'compat'
+    compat_dir.mkdir(parents=True, exist_ok=True)
+    for src_name, dst_name in (
+        ('scripts/nbt-aa-audio-owner.sh', 'audio-owner.sh'),
+        ('scripts/nbt-aa-display-owner.sh', 'display-owner.sh'),
+    ):
+        raw = (ROOT / src_name).read_bytes().replace(b'\r\n', b'\n')
+        (compat_dir / dst_name).write_bytes(raw)
 
     # 3. Patch slot/NbtAndroidAuto_ALL_Texts.zip with UTF-8 Chinese for all locales + zh-CN.txt + zh-TW.txt
     texts_path = out_dir / 'slot/NbtAndroidAuto_ALL_Texts.zip'

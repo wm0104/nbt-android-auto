@@ -37,6 +37,16 @@ try:
 except ImportError:  # shown nicely by the GUI / CLI below
     paramiko = None
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1] / 'scripts'
+if _SCRIPTS_DIR.is_dir() and str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+try:
+    import patch_upstream48_carplay
+    import patch_upstream48_knob
+except ImportError:
+    patch_upstream48_carplay = None
+    patch_upstream48_knob = None
+
 APP_NAME = 'NBT CarPlay / Android Auto 中文安装器'
 DEFAULT_HOST = '169.254.199.99'
 RT_DIR = '/var/opt/hmi/data/rw/NbtAndroidAutoRT'
@@ -69,11 +79,57 @@ def default_password():
 def available_profiles():
     """Return list of (payload_name, display_label) bundled in this installer."""
     profiles = []
-    if (payload_dir('payload') / 'manifest.json').is_file():
-        profiles.append(('payload', '2026.12.04 中文版（早期 001 NBT）'))
     if (payload_dir('payload_upstream') / 'manifest.json').is_file():
-        profiles.append(('payload_upstream', '2026.12.14.48 中文版（上游最新）'))
+        profiles.append(('payload_upstream', '2026.12.14.48 中文版（上游最新，支持新老 NBT 分流）'))
+    if (payload_dir('payload') / 'manifest.json').is_file():
+        profiles.append(('payload', '2026.12.04 中文版（早期 001 旧版稳定兜底）'))
     return profiles
+
+
+DEFAULT_UPSTREAM_OPTIONS = {
+    'most_mode': 'auto',        # 'auto' | '2' | '4'
+    'audio_mode': 'upstream',   # 'upstream' (F3/F6) | 'legacy-b8'
+    'vol3': False,              # 30-step B8 volume to 0 silence (nbt_knob + nbt_carplay)
+    'wheel1': False,            # steering wheel roller + left/right arrows + center panel |<< >>|
+    'usbfast': False,           # 4-spot pure USB speedup (~6s faster)
+    'display1': False,          # plug/unplug auto CarPlay display
+}
+
+
+def normalize_upstream_options(options=None, most_mode='auto'):
+    opts = dict(DEFAULT_UPSTREAM_OPTIONS)
+    if most_mode in ('auto', '2', '4'):
+        opts['most_mode'] = most_mode
+    if options:
+        for k in opts:
+            if k in options:
+                opts[k] = options[k]
+    if opts['most_mode'] not in ('auto', '2', '4'):
+        opts['most_mode'] = 'auto'
+    if opts['audio_mode'] not in ('upstream', 'legacy-b8'):
+        opts['audio_mode'] = 'upstream'
+    for bkey in ('vol3', 'wheel1', 'usbfast', 'display1'):
+        opts[bkey] = bool(opts[bkey])
+    # vol3 30-step attenuation requires B8 channel
+    if opts['vol3'] and opts['audio_mode'] != 'legacy-b8':
+        opts['audio_mode'] = 'legacy-b8'
+    return opts
+
+
+def format_upstream_options_summary(opts):
+    most_txt = {'auto': 'MOST 自动探测', '2': 'MOST 4.2（老车）', '4': 'MOST 4.4（新款）'}[opts['most_mode']]
+    audio_txt = '老车 B8 通道' if opts['audio_mode'] == 'legacy-b8' else '原版 F3 / F6'
+    extras = []
+    if opts['vol3']:
+        extras.append('30档音量静音(vol3)')
+    if opts['wheel1']:
+        extras.append('方向盘滚轮/面板左右切歌(wheel1)')
+    if opts['usbfast']:
+        extras.append('纯USB提速(usbfast1)')
+    if opts['display1']:
+        extras.append('插拔自动进退屏(display1)')
+    ext_txt = '、'.join(extras) if extras else '无（纯上游原版行为）'
+    return most_txt, audio_txt, ext_txt
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -373,8 +429,11 @@ def _apply_most_setting(nbt, log, root, most_mode, knob_bin):
             log('  已写入自动识别的 MOST 4.%s 配置（most-minor=%s）' % (detected, detected))
 
 
-def _install_slots(nbt, log, manifest, root='', force=False, gateway='', most_mode='auto'):
-    log('安装包（上游 A/B 槽位汉化版）%s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
+def _install_slots(nbt, log, manifest, root='', force=False, gateway='', most_mode='auto', options=None):
+    opts = normalize_upstream_options(options, most_mode=most_mode)
+    most_txt, audio_txt, ext_txt = format_upstream_options_summary(opts)
+    log('安装包（上游 A/B 槽位全量汉化版）%s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
+    log('本次安装配置：%s | 音源：%s | 老车修复/增强：%s' % (most_txt, audio_txt, ext_txt))
     preflight(nbt, log, root)
     nbt.run("chmod 700 '%s'" % (root + RT_DIR))
     running, selected = _slot_state(nbt, root)
@@ -384,6 +443,21 @@ def _install_slots(nbt, log, manifest, root='', force=False, gateway='', most_mo
     plugin, rest = [], []
     for entry in manifest['files']:
         entry = dict(entry, path=root + entry['target'].replace('{slot}', '%s/slot-%s' % (RT_DIR, target)))
+        src = entry.get('source', '')
+        if src == 'slot/nbt_carplay' and (opts['vol3'] or opts['usbfast']):
+            if patch_upstream48_carplay is None:
+                raise InstallError('安装包缺少 .48 nbt_carplay 补丁模块。')
+            entry['data'] = patch_upstream48_carplay.patch_carplay48(
+                entry['data'], dyn_gain=opts['vol3'], usbfast=opts['usbfast'])
+            tags = [t for t, on in (('vol3 30档动态静音', opts['vol3']), ('usbfast1 纯USB提速', opts['usbfast'])) if on]
+            log('  补丁    nbt_carplay 已应用：%s' % ' + '.join(tags))
+        elif src == 'slot/nbt_knob' and (opts['wheel1'] or opts['vol3']):
+            if patch_upstream48_knob is None:
+                raise InstallError('安装包缺少 .48 nbt_knob 补丁模块。')
+            entry['data'] = patch_upstream48_knob.patch_knob48(
+                entry['data'], wheel1=opts['wheel1'], vol3=opts['vol3'])
+            tags = [t for t, on in (('wheel1 方向盘滚轮/面板切歌', opts['wheel1']), ('vol3 中控/方向盘音量静音', opts['vol3'])) if on]
+            log('  补丁    nbt_knob 已应用：%s' % ' + '.join(tags))
         (plugin if entry['path'].startswith(root + PLUGIN_DIR + '/') else rest).append(entry)
 
     nbt.run("mkdir -p '%s' && touch '%s/%s' && rm -f '%s/%s'" % (slot_dir, slot_dir, SLOT_MARK, slot_dir, SLOT_PROVEN))
@@ -416,27 +490,80 @@ def _install_slots(nbt, log, manifest, root='', force=False, gateway='', most_mo
 
     # Clean up legacy single-folder runtime files when switching from old layout (keep gateway/most-minor/logs/settings)
     legacy_names = sorted({e['path'].split('/')[-1] for e in rest if e['path'].startswith(slot_dir + '/')}
-                          | {'VERSION', 'audio-owner.sh', 'display-owner.sh', 'audio-profile',
-                             'wheel-controls', 'display-profile'})
+                          | {'VERSION'})
     nbt.run("cd '%s' && rm -f %s" % (root + RT_DIR, ' '.join("'%s'" % n for n in legacy_names)), check=False)
-    _apply_most_setting(nbt, log, root, most_mode, slot_dir + '/nbt_knob')
+
+    # Apply selected opt-in legacy companion scripts & configs cleanly (remove when unselected)
+    compat_root = payload_dir('payload_upstream') / 'compat'
+    rt_root = root + RT_DIR
+    need_audio_lib = (opts['audio_mode'] == 'legacy-b8') or opts['display1']
+    if need_audio_lib:
+        audio_sh_path = compat_root / 'audio-owner.sh'
+        if not audio_sh_path.is_file():
+            raise InstallError('安装包缺少 compat/audio-owner.sh。')
+        nbt.put(audio_sh_path.read_bytes().replace(b'\r\n', b'\n'), rt_root + '/audio-owner.sh', '700')
+    else:
+        nbt.run("rm -f '%s/audio-owner.sh'" % rt_root, check=False)
+
+    if opts['audio_mode'] == 'legacy-b8':
+        nbt.put(b'legacy-b8\n', rt_root + '/audio-profile', '644')
+        nbt.run("rm -f '%s/audio-source'" % rt_root, check=False)
+        log('  已启用老车 B8 通道（audio-owner.sh + audio-profile=legacy-b8）')
+    else:
+        nbt.run("rm -f '%s/audio-profile'" % rt_root, check=False)
+        log('  已使用上游原版音源方案（F3 / F6，未启用老车 B8 通道）')
+
+    if opts['wheel1']:
+        nbt.put(b'prev-first\n', rt_root + '/wheel-controls', '644')
+        log('  已启用老车方向盘滚轮与中控左右切歌（wheel-controls=prev-first）')
+    else:
+        nbt.run("rm -f '%s/wheel-controls'" % rt_root, check=False)
+
+    if opts['display1']:
+        disp_sh_path = compat_root / 'display-owner.sh'
+        if not disp_sh_path.is_file():
+            raise InstallError('安装包缺少 compat/display-owner.sh。')
+        nbt.put(disp_sh_path.read_bytes().replace(b'\r\n', b'\n'), rt_root + '/display-owner.sh', '700')
+        nbt.put(b'connect\n', rt_root + '/display-profile', '644')
+        log('  已启用插拔手机自动进退 CarPlay 屏（display-owner.sh + display-profile=connect）')
+    else:
+        nbt.run("rm -f '%s/display-owner.sh' '%s/display-profile'" % (rt_root, rt_root), check=False)
+
+    profile_desc = 'most=%s audio=%s vol3=%d wheel1=%d usbfast=%d display1=%d\n' % (
+        opts['most_mode'], opts['audio_mode'], int(opts['vol3']), int(opts['wheel1']),
+        int(opts['usbfast']), int(opts['display1']))
+    nbt.put(profile_desc.encode('ascii'), rt_root + '/compat-profile', '644')
+
+    _apply_most_setting(nbt, log, root, opts['most_mode'], slot_dir + '/nbt_knob')
     if not root:
         nbt.run("rm -f '%s/%s'" % (SLOT_LINK, SLOT_MARK), check=False)
     dpi = root + RT_DIR + '/vid.dpi'
     nbt.run("test -f '%s' || echo 100 > '%s'" % (dpi, dpi))
     nbt.run("rm -f '%s/disabled'" % (root + RT_DIR))
-    if gateway and not root:
-        nbt.put((gateway + '\n').encode('ascii'), RT_DIR + '/gateway', '644')
-        log(tr('gateway_stored') % gateway)
+    if not root:
+        gateway_file = RT_DIR + '/gateway'
+        if gateway:
+            nbt.put((gateway + '\n').encode('ascii'), gateway_file, '644')
+            log(tr('gateway_stored') % gateway)
+        elif nbt.run("test -s '%s'" % gateway_file, check=False)[0] != 0:
+            found_gw = find_gateway(nbt.client.get_transport().getpeername()[0])
+            if found_gw:
+                nbt.put((found_gw + '\n').encode('ascii'), gateway_file, '644')
+                log(tr('gateway_found') % found_gw)
+            else:
+                log(tr('gateway_missing'))
+    if nbt.run("test -d '%s/var/opt/hmi/data/rw/Plugins/NbtSportGauges'" % root, check=False)[0] == 0:
+        log('  提示：检测到车机存在 M 性能仪表目录（已完整保留不动）。')
     _, out, _ = nbt.run("ls -l '%s' '%s' '%s'" % (root + RT_DIR, slot_dir, root + PLUGIN_DIR), check=False)
     log(out.decode('utf-8', 'replace').rstrip())
     log(tr('done_install'))
 
 
-def install(nbt, log, root='', force=False, gateway='', payload_name='payload', most_mode='auto'):
+def install(nbt, log, root='', force=False, gateway='', payload_name='payload', most_mode='auto', options=None):
     manifest = load_manifest(payload_name)
     if manifest.get('layout') == 'slots':
-        _install_slots(nbt, log, manifest, root=root, force=force, gateway=gateway, most_mode=most_mode)
+        _install_slots(nbt, log, manifest, root=root, force=force, gateway=gateway,
+                       most_mode=most_mode, options=options)
         return
 
     log('安装包（早期 001 老 NBT 兼容版）%s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
@@ -823,6 +950,11 @@ def _read_delta_fast(nbt, path, before_bytes):
 
 
 def _file_size(nbt, path):
+    code, out, _ = _safe_run(nbt, "ls -ln '%s' 2>/dev/null" % path, timeout=15)
+    if code == 0:
+        parts = out.decode('ascii', 'replace').strip().split()
+        if len(parts) >= 5 and parts[4].isdigit():
+            return int(parts[4])
     code, out, _ = _safe_run(nbt, "wc -c < '%s' 2>/dev/null" % path, timeout=15)
     if code == 0:
         tok = out.decode('ascii', 'replace').strip().split()
@@ -1285,10 +1417,10 @@ def run_gui(args):
 
     root = tk.Tk()
     root.title(APP_NAME)
-    root.minsize(640, 460)
+    root.minsize(680, 620)
     frame = ttk.Frame(root, padding=12)
     frame.pack(fill='both', expand=True)
-    ttk.Label(frame, text=tr('intro'), wraplength=600).grid(row=0, column=0, columnspan=4, sticky='w', pady=(0, 10))
+    ttk.Label(frame, text=tr('intro'), wraplength=640).grid(row=0, column=0, columnspan=4, sticky='w', pady=(0, 8))
     fields = {}
     for row, (key, default, show) in enumerate([('host', args.host, ''), ('port', str(args.port), ''),
                                                  ('user', args.user, ''), ('password', default_password(), '*')], start=1):
@@ -1306,29 +1438,138 @@ def run_gui(args):
     ttk.Label(frame, text='选择刷入版本').grid(row=6, column=0, sticky='w', pady=2)
     fields['profile'] = tk.StringVar(value=profiles[0][1] if profiles else '')
     profile_combo = ttk.Combobox(frame, textvariable=fields['profile'],
-                                 values=[label for _, label in profiles], state='readonly', width=44)
+                                 values=[label for _, label in profiles], state='readonly', width=50)
     profile_combo.grid(row=6, column=1, columnspan=3, sticky='w', pady=2)
 
+    preset_choices = [
+        ('new_nbt', '新款 NBT（默认原版：自动 MOST + F3/F6 音源，不打老车补丁）'),
+        ('old_001', '早期老 NBT（如 001：MOST 4.2 + B8 + 静音 + 方向盘/面板切歌 + 提速 + 自动屏）'),
+        ('custom', '自定义（在下方按车型自由选择）'),
+    ]
+    preset_map = {label: code for code, label in preset_choices}
+    preset_label_by_code = {code: label for code, label in preset_choices}
+    ttk.Label(frame, text='车机适配预设').grid(row=7, column=0, sticky='w', pady=2)
+    fields['preset'] = tk.StringVar(value=preset_choices[0][1])
+    preset_combo = ttk.Combobox(frame, textvariable=fields['preset'],
+                                values=[label for _, label in preset_choices], state='readonly', width=50)
+    preset_combo.grid(row=7, column=1, columnspan=3, sticky='w', pady=2)
+
     most_choices = [
-        ('auto', '自动探测（推荐，兼容 4.2 与 4.4）'),
+        ('auto', '自动探测（推荐，兼容 MOST 4.2 与 4.4）'),
         ('2', 'MOST 4.2（早期 001 老 NBT）'),
         ('4', 'MOST 4.4（新款 NBT）'),
     ]
     most_map = {label: code for code, label in most_choices}
-    ttk.Label(frame, text='MOST 控制接口').grid(row=7, column=0, sticky='w', pady=2)
+    most_label_by_code = {code: label for code, label in most_choices}
+    ttk.Label(frame, text='MOST 控制接口').grid(row=8, column=0, sticky='w', pady=2)
     fields['most'] = tk.StringVar(value=most_choices[0][1])
     most_combo = ttk.Combobox(frame, textvariable=fields['most'],
-                              values=[label for _, label in most_choices], state='readonly', width=44)
-    most_combo.grid(row=7, column=1, columnspan=3, sticky='w', pady=2)
+                              values=[label for _, label in most_choices], state='readonly', width=50)
+    most_combo.grid(row=8, column=1, columnspan=3, sticky='w', pady=2)
+
+    audio_choices = [
+        ('upstream', '原版 F3 / F6（新款 NBT 选；早期 001 老车不支持）'),
+        ('legacy-b8', '老车 B8 通道（早期 001 老 NBT 专用，不支持 F3/F6 时选）'),
+    ]
+    audio_map = {label: code for code, label in audio_choices}
+    audio_label_by_code = {code: label for code, label in audio_choices}
+    ttk.Label(frame, text='音源通道方案').grid(row=9, column=0, sticky='w', pady=2)
+    fields['audio'] = tk.StringVar(value=audio_choices[0][1])
+    audio_combo = ttk.Combobox(frame, textvariable=fields['audio'],
+                               values=[label for _, label in audio_choices], state='readonly', width=50)
+    audio_combo.grid(row=9, column=1, columnspan=3, sticky='w', pady=2)
+
+    opt_frame = ttk.LabelFrame(frame, text='早期老 NBT 专属修复与提速选项（仅 .48 版可选；新款 NBT 通常无需勾选）', padding=(8, 4))
+    opt_frame.grid(row=10, column=0, columnspan=4, sticky='ew', pady=(6, 4))
+    opt_vol3 = tk.BooleanVar(value=False)
+    opt_wheel1 = tk.BooleanVar(value=False)
+    opt_usbfast = tk.BooleanVar(value=False)
+    opt_display1 = tk.BooleanVar(value=False)
+    chk_vol3 = ttk.Checkbutton(opt_frame, text='老车 30 档动态音量静音（中控音量旋钮 + 方向盘 Vol±，需 B8）', variable=opt_vol3)
+    chk_wheel1 = ttk.Checkbutton(opt_frame, text='老车方向盘小滚轮与中控左右切歌（左=上一首 / 右=下一首）', variable=opt_wheel1)
+    chk_usbfast = ttk.Checkbutton(opt_frame, text='纯 USB 连接提速（砍掉 4 处死等，连接快约 6 秒）', variable=opt_usbfast)
+    chk_display1 = ttk.Checkbutton(opt_frame, text='插拔手机自动进退屏（插线自动进 CarPlay / 拔线回原车菜单）', variable=opt_display1)
+    chk_vol3.grid(row=0, column=0, sticky='w', padx=(0, 12), pady=1)
+    chk_wheel1.grid(row=1, column=0, sticky='w', padx=(0, 12), pady=1)
+    chk_usbfast.grid(row=0, column=1, sticky='w', pady=1)
+    chk_display1.grid(row=1, column=1, sticky='w', pady=1)
+
+    upstream_only_widgets = [preset_combo, audio_combo, chk_vol3, chk_wheel1, chk_usbfast, chk_display1]
+    _syncing = {'busy': False}
+
+    def sync_option_states():
+        is_up = profile_map.get(fields['profile'].get()) == 'payload_upstream'
+        for w in upstream_only_widgets:
+            if is_up:
+                w.configure(state='readonly' if isinstance(w, ttk.Combobox) else 'normal')
+            else:
+                w.configure(state='disabled')
+
+    def on_preset_changed(_evt=None):
+        if _syncing['busy']:
+            return
+        code = preset_map.get(fields['preset'].get(), 'custom')
+        if code == 'custom':
+            return
+        _syncing['busy'] = True
+        try:
+            if code == 'new_nbt':
+                fields['most'].set(most_label_by_code['auto'])
+                fields['audio'].set(audio_label_by_code['upstream'])
+                opt_vol3.set(False)
+                opt_wheel1.set(False)
+                opt_usbfast.set(False)
+                opt_display1.set(False)
+            elif code == 'old_001':
+                fields['most'].set(most_label_by_code['2'])
+                fields['audio'].set(audio_label_by_code['legacy-b8'])
+                opt_vol3.set(True)
+                opt_wheel1.set(True)
+                opt_usbfast.set(True)
+                opt_display1.set(True)
+        finally:
+            _syncing['busy'] = False
+
+    def on_manual_opt_changed(*_args):
+        if _syncing['busy']:
+            return
+        _syncing['busy'] = True
+        try:
+            if opt_vol3.get() and audio_map.get(fields['audio'].get()) != 'legacy-b8':
+                fields['audio'].set(audio_label_by_code['legacy-b8'])
+            if audio_map.get(fields['audio'].get()) != 'legacy-b8' and opt_vol3.get():
+                opt_vol3.set(False)
+            fields['preset'].set(preset_label_by_code['custom'])
+        finally:
+            _syncing['busy'] = False
+
+    def on_audio_changed(_evt=None):
+        if _syncing['busy']:
+            return
+        _syncing['busy'] = True
+        try:
+            if audio_map.get(fields['audio'].get()) != 'legacy-b8':
+                opt_vol3.set(False)
+            fields['preset'].set(preset_label_by_code['custom'])
+        finally:
+            _syncing['busy'] = False
+
+    profile_combo.bind('<<ComboboxSelected>>', lambda _e: sync_option_states())
+    preset_combo.bind('<<ComboboxSelected>>', on_preset_changed)
+    most_combo.bind('<<ComboboxSelected>>', on_manual_opt_changed)
+    audio_combo.bind('<<ComboboxSelected>>', on_audio_changed)
+    for var in (opt_vol3, opt_wheel1, opt_usbfast, opt_display1):
+        var.trace_add('write', on_manual_opt_changed)
 
     buttons = ttk.Frame(frame)
-    buttons.grid(row=8, column=0, columnspan=4, sticky='w', pady=10)
-    output = scrolledtext.ScrolledText(frame, height=16, state='disabled', font=('Courier', 9))
-    output.grid(row=9, column=0, columnspan=4, sticky='nsew')
-    frame.rowconfigure(9, weight=1)
+    buttons.grid(row=11, column=0, columnspan=4, sticky='w', pady=8)
+    output = scrolledtext.ScrolledText(frame, height=13, state='disabled', font=('Courier', 9))
+    output.grid(row=12, column=0, columnspan=4, sticky='nsew')
+    frame.rowconfigure(12, weight=1)
     frame.columnconfigure(3, weight=1)
     messages = queue.Queue()
-    widgets = [profile_combo, most_combo]
+    widgets = [profile_combo, preset_combo, most_combo, audio_combo, chk_vol3, chk_wheel1, chk_usbfast, chk_display1]
+    sync_option_states()
 
     def log(text):
         messages.put(str(text))
@@ -1339,6 +1580,7 @@ def run_gui(args):
             if item == '\0done':
                 for widget in widgets:
                     widget.configure(state='readonly' if isinstance(widget, ttk.Combobox) else 'normal')
+                sync_option_states()
                 continue
             if item.startswith('\0gateway '):
                 fields['gateway'].set(item.split(' ', 1)[1])
@@ -1393,8 +1635,8 @@ def run_gui(args):
                     save_logs(nbt, log, target_zip, args.root, record_knob=record_knob,
                               host=host, gateway=gateway, ask_no_iphone=ask_no_iphone_ui)
                 elif action == 'install':
-                    pname, mmode = extra if isinstance(extra, tuple) else (extra or 'payload', 'auto')
-                    install(nbt, log, args.root, gateway=gateway, payload_name=pname, most_mode=mmode)
+                    pname, mmode, opts = extra if (isinstance(extra, tuple) and len(extra) == 3) else (extra or 'payload', 'auto', None)
+                    install(nbt, log, args.root, gateway=gateway, payload_name=pname, most_mode=mmode, options=opts)
                 else:
                     uninstall(nbt, log, args.root)
             except InstallError as exc:
@@ -1485,17 +1727,29 @@ def run_gui(args):
     def do_install():
         chosen = profile_map.get(fields['profile'].get(), 'payload')
         mmode = most_map.get(fields['most'].get(), 'auto')
+        opts = None
         if chosen == 'payload_upstream':
+            opts = normalize_upstream_options({
+                'most_mode': mmode,
+                'audio_mode': audio_map.get(fields['audio'].get(), 'upstream'),
+                'vol3': opt_vol3.get(),
+                'wheel1': opt_wheel1.get(),
+                'usbfast': opt_usbfast.get(),
+                'display1': opt_display1.get(),
+            }, most_mode=mmode)
+            most_txt, audio_txt, ext_txt = format_upstream_options_summary(opts)
             ok = messagebox.askyesno(
                 APP_NAME,
                 '即将刷入【2026.12.14.48 中文版（上游最新）】。\n\n'
-                '• 会自动清理老版残留、保留网关配置，并按所选方式配置 MOST 接口；\n'
-                '• 如在老车上出现异常，可随时切回「2026.12.04 中文版」重新刷入恢复。\n\n'
-                '确定继续安装吗？'
+                '• MOST 接口：%s\n'
+                '• 音源通道：%s\n'
+                '• 老车修复/增强：%s\n'
+                '• 会自动保留网关与个人设置；如需回退可随时切回旧版重刷。\n\n'
+                '确定继续安装吗？' % (most_txt, audio_txt, ext_txt)
             )
             if not ok:
                 return
-        start('install', (chosen, mmode))
+        start('install', (chosen, mmode, opts))
 
     for column, (key, command) in enumerate([('install', do_install), ('uninstall', do_uninstall),
                                              ('logs', do_logs), ('reboot', do_reboot)]):
@@ -1503,23 +1757,15 @@ def run_gui(args):
         button.grid(row=0, column=column, padx=(0, 8))
         widgets.append(button)
     try:
-        manifest = json.loads((payload_dir() / 'manifest.json').read_text(encoding='utf-8'))
-        log('安装包：%s（%d 个文件）' % (manifest.get('version', '?'), len(manifest['files'])))
-        if manifest.get('localization', {}).get('native_ui') == 'upstream':
-            log('已汉化安装器和车机菜单；行程、音量浮窗及仪表电话列表沿用上游显示语言。')
-        most_minor = manifest.get('localization', {}).get('most_minor')
-        if most_minor is not None:
-            log('车机控制接口兼容配置：MOST 4.%d。' % most_minor)
-        loc = manifest.get('localization', {})
-        if loc.get('audio_profile') == 'legacy-b8':
-            parts = ['B8 自动音源与熄火唤醒恢复']
-            if loc.get('wheel_controls') == 'prev-first':
-                parts.append('方向盘左右切歌/滚轮')
-            if loc.get('display_profile') == 'connect':
-                parts.append('插线自动进入 CarPlay')
-            if loc.get('volume_profile') == 'legacy-b8-dyn':
-                parts.append('CarPlay 30 档动态降到 0 静音（不影响原车音源）')
-            log('已包含实车验收兼容修复：' + '、'.join(parts) + '。')
+        up_mf = payload_dir('payload_upstream') / 'manifest.json'
+        if up_mf.is_file():
+            um = json.loads(up_mf.read_text(encoding='utf-8'))
+            log('默认版本：%s（%d 个文件，全量防乱码汉化）' % (um.get('version', '?'), len(um['files'])))
+            log('适配指引：新款 NBT 直接用默认预设即可；早期老 NBT（如 001）请在上方「车机适配预设」选「早期老 NBT」，或按需勾选下方老车修复项。')
+        leg_mf = payload_dir('payload') / 'manifest.json'
+        if leg_mf.is_file():
+            lm = json.loads(leg_mf.read_text(encoding='utf-8'))
+            log('备用兜底：%s（%d 个文件，已内置全套 001 老车修复）' % (lm.get('version', '?'), len(lm['files'])))
     except Exception as exc:
         log('%s：安装文件：%s' % (tr('error'), exc))
     if paramiko is None:
