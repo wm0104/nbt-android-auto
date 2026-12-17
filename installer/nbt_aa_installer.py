@@ -380,6 +380,135 @@ def uninstall(nbt, log, root=''):
     log(tr('done_uninstall'))
 
 
+def _probe_gateway_reachable(host, gateway=''):
+    gw = gateway.strip() if gateway else ''
+    if not gw:
+        gw = find_gateway(host, timeout=1.5) or ''
+    if not gw:
+        return '', False
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(1.0)
+    try:
+        sock.connect((gw, 6801))
+        return gw, True
+    except OSError:
+        return gw, False
+    finally:
+        sock.close()
+
+
+def _preflight_diag_probe(nbt, host, gateway='', root=''):
+    """4-layer read-only preflight check:
+    1) Link & gateway, 2) Plugin install/load/daemons, 3) USB iPhone & CarPlay screen state, 4) Control/audio readiness.
+    """
+    ram_rt = '/fs/ram3/nbt-aa-native'
+    gw_ip, gw_ok = _probe_gateway_reachable(host, gateway)
+    cmd = (
+        "echo '@INSTALLED@'; test -f '%s/VERSION' -a -f '%s/libNbtAndroidAuto.so' && echo YES || echo NO; "
+        "echo '@PLUGIN_LOADED@'; pidin -p HmiMain3D mem 2>/dev/null | grep -q NbtAndroidAuto && echo YES || echo NO; "
+        "echo '@NBTAAD@'; (test -d '%s/var/opt/hmi/data/rw/Plugins/NbtAad' -o -d /opt/hmi/ID5/data/ro/Plugins/NbtAad) && echo YES || echo NO; "
+        "echo '@PROCS@'; pidin arg 2>/dev/null | grep -e native_service -e nbt_knob -e audio-owner -e display-owner -e nbt_decoder -e nbt_carplay; "
+        "echo '@USB_APPLE@'; usb -v 2>/dev/null | grep -e '0x05ac' -e 'Apple' -e 'iPhone' | sed 10q; "
+        "echo '@STATE@'; cat /fs/ram3/nbt-aa-state 2>/dev/null; echo ''; "
+        "echo '@HIDDEN@'; test -e /fs/ram3/nbt-aa-hidden && echo YES || echo NO; "
+        "echo '@HWFAIL@'; test -e '%s/decoder.hwfail' && echo YES || echo NO; "
+        "echo '@CP_LAST@'; f=`ls -t '%s'/carplay-*.log 2>/dev/null | sed 1q`; "
+        "if test -n \"$f\"; then tail -30 \"$f\" 2>/dev/null; fi"
+        % (root + RT_DIR, root + PLUGIN_DIR, root, ram_rt, ram_rt)
+    )
+    _, out, _ = nbt.run(cmd, check=False, timeout=20)
+    raw = out.decode('utf-8', 'replace')
+
+    def section(tag):
+        marker = '@' + tag + '@'
+        if marker not in raw:
+            return ''
+        part = raw.split(marker, 1)[1]
+        for nxt in ('@INSTALLED@', '@PLUGIN_LOADED@', '@NBTAAD@', '@PROCS@', '@USB_APPLE@', '@STATE@', '@HIDDEN@', '@HWFAIL@', '@CP_LAST@'):
+            if nxt != marker and nxt in part:
+                part = part.split(nxt, 1)[0]
+        return part.strip()
+
+    procs = section('PROCS')
+    usb_apple_txt = section('USB_APPLE')
+    cp_last = section('CP_LAST')
+    st = {
+        'gateway_ip': gw_ip,
+        'gateway_ok': gw_ok,
+        'installed': section('INSTALLED') == 'YES',
+        'plugin_loaded': section('PLUGIN_LOADED') == 'YES',
+        'has_nbtaad': section('NBTAAD') == 'YES',
+        'proc_ns': 'native_service' in procs,
+        'proc_knob': 'nbt_knob' in procs,
+        'proc_audio': 'audio-owner' in procs,
+        'proc_display': 'display-owner' in procs,
+        'proc_dec': 'nbt_decoder' in procs,
+        'proc_cp': 'nbt_carplay' in procs,
+        'usb_apple': bool(usb_apple_txt),
+        'state_text': section('STATE'),
+        'hidden': section('HIDDEN') == 'YES',
+        'hwfail': section('HWFAIL') == 'YES',
+        'cp_has_video': any(k in cp_last.lower() for k in ('keyframe', 'first frame', '1280x480', '800x480', 'video:')),
+    }
+
+    if not st['usb_apple'] and not st['proc_cp']:
+        st['phone_verdict'] = '未检测到 iPhone（未插线，或车机 USB 根本未识别到手机）'
+    elif st['usb_apple'] and not st['proc_cp']:
+        st['phone_verdict'] = 'USB 已识别 iPhone，但 CarPlay 进程未启动（可能刚插上还在等待，或 native_service/iPod 占用异常）'
+    elif st['hwfail']:
+        st['phone_verdict'] = 'CarPlay 已启动，但硬件视频解码失败（可能黑屏或 6.5 寸小屏 800x480 分辨率冲突）'
+    elif st['proc_cp'] and st['hidden']:
+        st['phone_verdict'] = 'CarPlay 已连上，但窗口处于隐藏状态（进不去界面：未切屏、未加载插件或处于原车页面）'
+    elif st['proc_cp'] and not st['hidden']:
+        st['phone_verdict'] = 'CarPlay 已连上且画面窗口处于显示状态（已进入界面）'
+    else:
+        st['phone_verdict'] = '状态未知，请查看完整日志'
+    return st
+
+
+def _format_four_layer_verdict(st, live_knob_lines=None, record_knob=False):
+    out = ['=== 四层条件自动体检结论 ===']
+    # Layer 1
+    gw_desc = ('在线 (%s:6801)' % st['gateway_ip']) if st['gateway_ok'] else '未响应/休眠（不影响取日志，仅影响远程重启）'
+    out.append('[1] 车机与网关：SSH 连通正常 | ZGW 网关：%s' % gw_desc)
+    # Layer 2
+    if not st['installed']:
+        l2 = '异常！未检测到完整安装包文件，请先点击「安装 / 更新」。'
+    elif not st['plugin_loaded']:
+        l2 = '未生效！HmiMain3D 未加载插件（常见原因：安装后未重启车机，或未开通 REMOTE_HMI / CONNECTED_DRIVE 编码）。'
+    elif not st['proc_ns']:
+        l2 = '异常！插件已加载但 native_service 后台服务未运行。'
+    else:
+        missing = []
+        if not st['proc_knob']:
+            missing.append('nbt_knob(旋钮)')
+        if not st['proc_audio']:
+            missing.append('audio-owner(B8音源)')
+        if not st['proc_dec']:
+            missing.append('nbt_decoder(解码器)')
+        if missing:
+            l2 = '部分异常！缺失进程：' + '、'.join(missing)
+        else:
+            l2 = '正常（插件已加载，核心后台服务均在运行）'
+    if st['has_nbtaad']:
+        l2 += ' [注意：检测到 NbtAad 插件，可能存在冲突]'
+    out.append('[2] 插件与服务：' + l2)
+    # Layer 3
+    out.append('[3] 手机与界面：%s（状态：%s）' % (st['phone_verdict'], st['state_text'] or '无'))
+    # Layer 4
+    if record_knob and live_knob_lines is not None:
+        if not st['proc_knob']:
+            l4 = 'nbt_knob 未运行，无法接收旋钮/按键（请看 knob.log 报错）。'
+        elif live_knob_lines == 0:
+            l4 = '15 秒现场操作收到 0 条旋钮事件（高度疑似 MOST 4.2/4.4 版本不匹配或实例号不同）。'
+        else:
+            l4 = '15 秒现场操作收到 %d 条旋钮/按键事件（总线已通，详看 live_knob_test.txt）。' % live_knob_lines
+    else:
+        l4 = '未执行现场 15 秒按键录制（已抓取完整静态 knob.log / audio-owner.log / carplay 日志）。'
+    out.append('[4] 旋钮与控制：' + l4)
+    return out
+
+
 def _file_size(nbt, path):
     code, out, _ = nbt.run("wc -c < '%s' 2>/dev/null" % path, check=False, timeout=15)
     if code == 0:
@@ -389,10 +518,17 @@ def _file_size(nbt, path):
     return 0
 
 
-def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, carplay_text, live_knob_text, record_knob):
+def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, carplay_text, live_knob_text, record_knob, preflight=None):
     lines = [
         '=== NBT CarPlay / Android Auto 车机全项诊断体检报告 ===',
         '采集时间: %s' % time.strftime('%Y-%m-%d %H:%M:%S'),
+    ]
+    if preflight:
+        live_cnt = len([ln for ln in live_knob_text.splitlines() if ln.strip()]) if record_knob else None
+        lines.append('')
+        lines.extend(_format_four_layer_verdict(preflight, live_knob_lines=live_cnt, record_knob=record_knob))
+        lines.append('')
+    lines += [
         '已安装版本 (VERSION): %s' % (meta.get('VERSION') or '(缺失)'),
         'MOST 兼容配置 (most-minor): %s' % (meta.get('most-minor') or '(未配置/默认4.4)'),
         '音源配置 (audio-profile): %s' % (meta.get('audio-profile') or '(未配置)'),
@@ -496,11 +632,33 @@ def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, 
     return '\n'.join(lines) + '\n'
 
 
-def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=15):
+def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=15,
+              host=DEFAULT_HOST, gateway='', ask_no_iphone=None):
     ram_rt = '/fs/ram3/nbt-aa-native'
     knob_log_path = ram_rt + '/knob.log'
     live_knob_bytes = b''
     live_native_bytes = b''
+
+    preflight = None
+    if not root:
+        while True:
+            log('正在执行四层前置体检（车机/网关 → 插件/服务 → 手机USB/界面状态）...')
+            preflight = _preflight_diag_probe(nbt, host, gateway=gateway, root=root)
+            if preflight['usb_apple'] or preflight['proc_cp'] or ask_no_iphone is None:
+                break
+            log('  [提示] 当前车机未检测到 iPhone（USB 未识别且 CarPlay 未运行）。')
+            choice = ask_no_iphone()
+            if choice is None:
+                log('已取消保存诊断日志。')
+                return
+            if choice is True:
+                log('正在重新检测手机连接状态...')
+                continue
+            log('按用户选择：继续导出当前状态日志（报告将标注 USB 未识别到 iPhone）。')
+            break
+
+        for line in _format_four_layer_verdict(preflight, record_knob=False)[:4]:
+            log('  ' + line)
 
     if record_knob and not root:
         log('准备开始 %d 秒现场旋钮/按键录制（100%% 只读，不会修改车机）...' % record_seconds)
@@ -649,11 +807,18 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             carplay_text,
             live_knob_text,
             record_knob,
+            preflight=preflight,
         )
         archive.writestr('SUMMARY.txt', summary_text.encode('utf-8'))
         count += 1
 
+    if preflight:
+        live_cnt = len([ln for ln in live_knob_text.splitlines() if ln.strip()]) if record_knob else None
+        log('')
+        for line in _format_four_layer_verdict(preflight, live_knob_lines=live_cnt, record_knob=record_knob):
+            log(line)
     log('已保存 %d 个诊断文件（含中文体检报告 SUMMARY.txt）：%s' % (count, target_zip))
+    log('请将此 ZIP 文件直接发送给开发者分析。')
 
 
 def reboot(nbt, log):
@@ -830,13 +995,30 @@ def run_gui(args):
             widget.configure(state='disabled')
         log('--- ' + time.strftime('%H:%M:%S') + ' ' + tr('busy'))
 
+        def ask_no_iphone_ui():
+            done = threading.Event()
+            box = {'val': False}
+            def _prompt():
+                box['val'] = messagebox.askyesnocancel(
+                    APP_NAME,
+                    '前置检测未在车机中发现 iPhone！\n\n'
+                    '• 如果还没插手机：请先用数据线插上 iPhone，等约 10 秒后点「是」重试检测。\n'
+                    '• 如果已经插着手机但车机就是认不到/进不去：点「否」继续导出日志（报告会标注 USB 未识别）。\n'
+                    '• 点「取消」中止保存。'
+                )
+                done.set()
+            root.after(0, _prompt)
+            done.wait()
+            return box['val']
+
         def work():
             nbt = None
             try:
                 nbt = Nbt(host, port, user, password=password or None, key_file=args.key, log=log)
                 if action == 'logs':
                     target_zip, record_knob = extra
-                    save_logs(nbt, log, target_zip, args.root, record_knob=record_knob)
+                    save_logs(nbt, log, target_zip, args.root, record_knob=record_knob,
+                              host=host, gateway=gateway, ask_no_iphone=ask_no_iphone_ui)
                 elif action == 'install':
                     install(nbt, log, args.root, gateway=gateway)
                 else:
