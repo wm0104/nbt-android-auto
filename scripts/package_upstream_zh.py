@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -254,44 +255,60 @@ def localize_upstream(archive_path: Path, out_dir: Path):
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(data)
 
-    # 1. Patch slot/NbtAndroidAuto.xml using Unicode textIdModel (strictly ASCII inside XML!)
+    # 1. Patch slot/NbtAndroidAuto.xml via surgical text edits (preserve exact BMW XML header & formatting!)
     xml_path = out_dir / 'slot/NbtAndroidAuto.xml'
-    tree = ET.parse(xml_path)
-    root = tree.getroot()
-    models = root.find('pluginApp/models')
-    if models is None:
-        raise SystemExit('Missing pluginApp/models in upstream NbtAndroidAuto.xml')
+    xml_str = xml_path.read_text(encoding='utf-8')
+    assert 'applicationType="CarSharing"' in xml_str
+    xml_str = xml_str.replace('applicationType="CarSharing"', 'applicationType="OnlineServices"', 1)
+    xml_str = xml_str.replace('\u00a9', '(C)')
 
-    existing_ids = {n.get('id') for n in root.iter() if n.get('id')}
-    next_id = 5001
+    root_check = ET.fromstring(xml_str.encode('utf-8'))
+    existing_ids = {n.get('id') for n in root_check.iter() if n.get('id')}
+    next_mid = 1201
+    next_tid = 201
+    new_models_xml = []
     added_texts = {}
 
-    for node in root.iter():
-        nid = node.get('id')
-        if nid in STATIC_NODE_ZH and not node.get('textModel'):
-            while str(next_id) in existing_ids:
-                next_id += 1
-            mid = str(next_id)
-            existing_ids.add(mid)
-            next_id += 1
-            ET.SubElement(models, 'textIdModel', {'id': mid, 'textId': mid, 'preinst': 'false'})
-            node.set('textModel', mid)
-            added_texts[mid] = STATIC_NODE_ZH[nid]
+    for nid, zh_text in STATIC_NODE_ZH.items():
+        # Match the opening tag with id="nid" only if it does NOT already have textModel=
+        pat = re.compile(r'(<(?:checkbox|radiobutton|button|label)\b[^>]*\bid="' + re.escape(nid) + r'"[^>]*?)(/?>)')
+        m = pat.search(xml_str)
+        if not m:
+            continue
+        open_tag, close_tok = m.group(1), m.group(2)
+        if 'textModel=' in open_tag:
+            continue
+        while str(next_mid) in existing_ids:
+            next_mid += 1
+        mid = str(next_mid)
+        tid = str(next_tid)
+        existing_ids.add(mid)
+        next_mid += 1
+        next_tid += 1
+        new_models_xml.append(f'      <textIdModel id="{mid}" textId="{tid}" preinst="false"/>')
+        added_texts[tid] = zh_text
+        xml_str = xml_str[:m.start()] + open_tag + f' textModel="{mid}"' + close_tok + xml_str[m.end():]
 
-    # Ensure ZERO non-ASCII characters remain inside XML (NBT reads inline XML text as Latin-1!)
-    for node in root.iter():
-        for k, v in list(node.attrib.items()):
-            if not v.isascii():
-                node.set(k, v.replace('\u00a9', '(C)'))
-        if node.text and not node.text.isascii():
-            node.text = node.text.encode('ascii', 'ignore').decode('ascii')
+    assert '</models>' in xml_str
+    xml_str = xml_str.replace('    </models>', '\n'.join(new_models_xml) + '\n    </models>', 1)
 
-    xml_bytes = ET.tostring(root, encoding='utf-8', xml_declaration=True)
-    # Final strict check: pure ASCII XML
-    xml_bytes.decode('ascii')
+    # Strict validation: valid XML, zero duplicate IDs, 100% pure ASCII (prevents NBT Latin-1 mojibake)
+    xml_bytes = xml_str.encode('ascii')
+    final_root = ET.fromstring(xml_bytes)
+    all_ids = [n.get('id') for n in final_root.iter() if n.get('id') and n.tag != 'property']
+    if len(all_ids) != len(set(all_ids)):
+        raise SystemExit('Duplicate ID in patched upstream XML')
     xml_path.write_bytes(xml_bytes)
 
-    # 2. Patch slot/NbtAndroidAuto_ALL_Texts.zip with UTF-8 Chinese for all locales + zh-CN.txt
+    # 2. Patch slot/boot.sh: ONLY add MOST 4.2 override (export NBT_MOST_MINOR=2) for 001 NBT knob
+    boot_path = out_dir / 'slot/boot.sh'
+    boot_str = boot_path.read_text(encoding='utf-8').replace('\r\n', '\n')
+    assert 'exec >> $LOG 2>&1\n' in boot_str
+    if 'NBT_MOST_MINOR' not in boot_str:
+        boot_str = boot_str.replace('exec >> $LOG 2>&1\n', 'exec >> $LOG 2>&1\nexport NBT_MOST_MINOR=2\n', 1)
+    boot_path.write_bytes(boot_str.encode('utf-8'))
+
+    # 3. Patch slot/NbtAndroidAuto_ALL_Texts.zip with UTF-8 Chinese for all locales + zh-CN.txt + zh-TW.txt
     texts_path = out_dir / 'slot/NbtAndroidAuto_ALL_Texts.zip'
     with zipfile.ZipFile(texts_path) as tz_in:
         locale_names = list(tz_in.namelist())
@@ -304,21 +321,22 @@ def localize_upstream(archive_path: Path, out_dir: Path):
     if missing_keys:
         raise SystemExit('Missing Chinese translations for upstream text IDs: ' + ', '.join(missing_keys))
 
-    all_locales = locale_names + (['zh-CN.txt'] if 'zh-CN.txt' not in locale_names else [])
+    all_locales = list(locale_names)
+    for extra_loc in ('zh-CN.txt', 'zh-TW.txt'):
+        if extra_loc not in all_locales:
+            all_locales.append(extra_loc)
+    sorted_ids = sorted(merged.keys(), key=lambda x: int(x))
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as tz_out:
         for lname in all_locales:
             loc_code = lname[:-4]
             lines = ['100000=' + loc_code]
-            for k in orig_keys:
-                if k != '100000':
-                    lines.append(f'{k}={merged[k]}')
-            for k, v in added_texts.items():
-                lines.append(f'{k}={v}')
+            for k in sorted_ids:
+                lines.append(f'{k}={merged[k]}')
             tz_out.writestr(lname, ('\n'.join(lines) + '\n').encode('utf-8'))
     texts_path.write_bytes(buf.getvalue())
 
-    # 3. Update manifest checksums and metadata
+    # 4. Update manifest checksums and metadata
     for entry in manifest['files']:
         data = (out_dir / entry['source']).read_bytes()
         entry['size'] = len(data)
@@ -330,9 +348,11 @@ def localize_upstream(archive_path: Path, out_dir: Path):
         'upstream_tag': UPSTREAM_TAG,
         'static_models_added': len(added_texts),
         'xml_pure_ascii': True,
+        'entry': 'OnlineServices',
+        'most_minor': 2,
     }
     (out_dir / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    print(f'OK! Generated {out_dir} ({OUT_VERSION}): {len(orig_keys)-1} dynamic IDs + {len(added_texts)} static Unicode models, XML 100% ASCII.')
+    print(f'OK! Generated {out_dir} ({OUT_VERSION}): {len(orig_keys)-1} dynamic IDs + {len(added_texts)} static Unicode models (OnlineServices + MOST 4.2), XML 100% ASCII.')
 
 
 def main():
