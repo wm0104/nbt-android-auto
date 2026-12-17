@@ -70,9 +70,9 @@ def available_profiles():
     """Return list of (payload_name, display_label) bundled in this installer."""
     profiles = []
     if (payload_dir('payload') / 'manifest.json').is_file():
-        profiles.append(('payload', '早期 001 老 NBT 兼容中文版（2026.12.04 极速稳定，推荐）'))
+        profiles.append(('payload', '2026.12.04 中文版（早期 001 NBT）'))
     if (payload_dir('payload_upstream') / 'manifest.json').is_file():
-        profiles.append(('payload_upstream', '上游最新 A/B 槽位汉化版（2026.12.14.48，新音质/中控切歌）'))
+        profiles.append(('payload_upstream', '2026.12.14.48 中文版（上游最新）'))
     return profiles
 
 
