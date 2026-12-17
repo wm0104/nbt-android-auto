@@ -380,26 +380,226 @@ def uninstall(nbt, log, root=''):
     log(tr('done_uninstall'))
 
 
-def save_logs(nbt, log, target_zip, root=''):
+def _file_size(nbt, path):
+    code, out, _ = nbt.run("wc -c < '%s' 2>/dev/null" % path, check=False, timeout=15)
+    if code == 0:
+        tok = out.decode('ascii', 'replace').strip().split()
+        if tok and tok[0].isdigit():
+            return int(tok[0])
+    return 0
+
+
+def _build_diag_summary(meta, overview_text, knob_text, live_knob_text, record_knob):
+    lines = [
+        '=== NBT CarPlay / Android Auto 车机诊断体检报告 ===',
+        '采集时间: %s' % time.strftime('%Y-%m-%d %H:%M:%S'),
+        '已安装版本 (VERSION): %s' % (meta.get('VERSION') or '(缺失)'),
+        'MOST 兼容配置 (most-minor): %s' % (meta.get('most-minor') or '(未配置/默认4.4)'),
+        '音源配置 (audio-profile): %s' % (meta.get('audio-profile') or '(未配置)'),
+        '方向盘配置 (wheel-controls): %s' % (meta.get('wheel-controls') or '(未配置)'),
+        '自动切屏 (display-profile): %s' % (meta.get('display-profile') or '(未配置)'),
+        '当前运行状态 (nbt-aa-state): %s' % (meta.get('nbt-aa-state') or '(未知)'),
+        '蓝牙模式 (nbt-cp-bt-mode): %s' % (meta.get('nbt-cp-bt-mode') or '(未知)'),
+        '',
+        '--- 核心进程与环境自动检查 ---',
+    ]
+    has_knob_proc = 'nbt_knob' in overview_text
+    has_ns_proc = 'native_service' in overview_text
+    has_cp_proc = 'nbt_carplay' in overview_text
+    has_nbtaad = 'NbtAad' in overview_text
+    lines.append('native_service 运行中: %s' % ('是' if has_ns_proc else '否 (异常!)'))
+    lines.append('nbt_knob 运行中: %s' % ('是' if has_knob_proc else '否 (旋钮失灵关键线索!)'))
+    lines.append('nbt_carplay 运行中: %s' % ('是' if has_cp_proc else '否 (未插手机或未启动)'))
+    lines.append('检测到 NbtAad 插件冲突: %s' % ('是 (可能冲突!)' if has_nbtaad else '否'))
+    lines.append('knob.log 大小: %d 字节' % len(knob_text.encode('utf-8', 'replace')))
+
+    knob_low = knob_text.lower()
+    hints = []
+    if not has_knob_proc:
+        hints.append('[!] 进程表里未发现 nbt_knob，请重点查看 boot.log / native.log / knob.log 开头是否启动崩溃或缺库。')
+    if not knob_text.strip():
+        hints.append('[!] knob.log 为空或不存在，说明 nbt_knob 未成功启动或尚未产生任何输出。')
+    for kw, msg in [
+        ('could not load library', '[!] 发现动态库加载失败 (ldd/so 缺失)。'),
+        ('attach', '[?] knob.log 包含 attach 记录，请核对 MOST 版本 (4.2 vs 4.4) 是否握手成功。'),
+        ('failed', '[?] knob.log 出现 failed 字样，请查看下方摘录。'),
+        ('error', '[?] knob.log 出现 error 字样，请查看下方摘录。'),
+        ('timeout', '[?] knob.log 出现 timeout，可能是 MOST/DSI 接口版本不匹配。'),
+    ]:
+        if kw in knob_low:
+            hints.append(msg)
+    if record_knob:
+        live_lines = [ln for ln in live_knob_text.splitlines() if ln.strip()]
+        lines.append('15 秒现场旋钮/按键录制: 已执行，knob.log 新增 %d 行' % len(live_lines))
+        if len(live_lines) == 0:
+            hints.append('[!] 15 秒现场操作期间 knob.log 新增 0 行：说明 nbt_knob 未收到任何旋钮/按键消息（常见于 MOST 版本不对、实例号不同或进程未连上总线）。')
+        else:
+            hints.append('[OK] 15 秒现场操作期间 knob.log 收到 %d 行新记录，请查看 live_knob_test.txt 分析按键码。' % len(live_lines))
+    else:
+        lines.append('15 秒现场旋钮/按键录制: 未执行（仅静态抓取）')
+
+    lines.append('')
+    lines.append('--- 自动初判线索 ---')
+    lines.extend(hints or ['未发现明显启动报错，请结合 knob.log 与 system_probe.txt 进一步分析。'])
+
+    if knob_text.strip():
+        k_lines = knob_text.splitlines()
+        lines.append('')
+        lines.append('--- knob.log 开头 40 行（启动与 MOST/DSI 握手） ---')
+        lines.extend(k_lines[:40])
+        if len(k_lines) > 40:
+            lines.append('')
+            lines.append('--- knob.log 末尾 40 行（最新状态） ---')
+            lines.extend(k_lines[-40:])
+
+    if record_knob and live_knob_text.strip():
+        lines.append('')
+        lines.append('--- 15 秒现场录制 knob.log 新增内容（最多 60 行） ---')
+        lines.extend(live_knob_text.splitlines()[:60])
+
+    return '\n'.join(lines) + '\n'
+
+
+def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=15):
+    ram_rt = '/fs/ram3/nbt-aa-native'
+    knob_log_path = ram_rt + '/knob.log'
+    live_knob_bytes = b''
+    live_native_bytes = b''
+
+    if record_knob and not root:
+        log('准备开始 %d 秒现场旋钮/按键录制（100%% 只读，不会修改车机）...' % record_seconds)
+        before_knob = _file_size(nbt, knob_log_path)
+        before_native = _file_size(nbt, ram_rt + '/native.log')
+        log('>>> 请在接下来 %d 秒内依次操作：' % record_seconds)
+        log('    1. 顺时针/逆时针转动 iDrive 旋钮几下；')
+        log('    2. 按下 iDrive 旋钮 1-2 次；')
+        log('    3. 按一下 BACK 或 MENU 键；')
+        log('    4. 拧一下中控音量旋钮、按一下方向盘切歌/滚轮。')
+        for remain in range(record_seconds, 0, -3):
+            log('    录制中，剩余约 %d 秒...' % remain)
+            time.sleep(min(3, remain))
+        log('现场录制结束，正在抓取全量诊断日志与车机环境信息...')
+        _, full_knob_after, _ = nbt.run("cat '%s' 2>/dev/null" % knob_log_path, check=False, timeout=20)
+        if len(full_knob_after) > before_knob:
+            live_knob_bytes = full_knob_after[before_knob:]
+        _, full_native_after, _ = nbt.run("cat '%s' 2>/dev/null" % (ram_rt + '/native.log'), check=False, timeout=20)
+        if len(full_native_after) > before_native:
+            live_native_bytes = full_native_after[before_native:]
+
     sources = []
     for directory in (root + RT_DIR + '/logs', root + RT_DIR + '/logs.prev', root + RT_DIR + '/snapshots'):
-        code, out, _ = nbt.run("ls '%s'" % directory, check=False)
+        code, out, _ = nbt.run("ls '%s' 2>/dev/null" % directory, check=False, timeout=15)
         if code == 0:
             sources += [directory + '/' + name for name in out.decode('utf-8', 'replace').split()]
-    sources += ['/fs/ram3/nbt-aa-plugin.log', '/fs/ram3/nbt-aa-boot.log', '/fs/ram3/nbt-aa-state', '/fs/ram3/nbt-cluster.log',
-                '/fs/ram3/nbt-aa-native/native.log',
-                root + RT_DIR + '/VERSION', root + RT_DIR + '/vid.dpi']
+
+    # Discover live session logs in RAM (carplay-*.log, aa-*.log, decoder*.log, etc.)
+    code, ram_out, _ = nbt.run("ls -t '%s' 2>/dev/null" % ram_rt, check=False, timeout=15)
+    if code == 0:
+        for name in ram_out.decode('utf-8', 'replace').split():
+            if name.endswith('.log') or name.endswith('.txt'):
+                full = ram_rt + '/' + name
+                if full not in sources:
+                    sources.append(full)
+
+    fixed_sources = [
+        '/fs/ram3/nbt-aa-plugin.log',
+        '/fs/ram3/nbt-aa-boot.log',
+        '/fs/ram3/nbt-aa-state',
+        '/fs/ram3/nbt-cluster.log',
+        '/fs/ram3/nbt-cp-bt-mode',
+        ram_rt + '/knob.log',
+        ram_rt + '/native.log',
+        ram_rt + '/audio-owner.log',
+        ram_rt + '/display-owner.log',
+        root + RT_DIR + '/VERSION',
+        root + RT_DIR + '/most-minor',
+        root + RT_DIR + '/audio-profile',
+        root + RT_DIR + '/wheel-controls',
+        root + RT_DIR + '/display-profile',
+        root + RT_DIR + '/gateway',
+        root + RT_DIR + '/vid.dpi',
+        root + RT_DIR + '/disabled',
+        root + RT_DIR + '/cluster-off',
+        root + RT_DIR + '/trip.off',
+    ]
+    for path in fixed_sources:
+        if path not in sources:
+            sources.append(path)
+
     count = 0
+    meta = {}
+    knob_text = ''
     with zipfile.ZipFile(target_zip, 'w', zipfile.ZIP_DEFLATED) as archive:
         for path in sources:
-            code, data, _ = nbt.run("cat '%s'" % path, check=False)
-            if code == 0:
+            code, data, _ = nbt.run("cat '%s' 2>/dev/null" % path, check=False, timeout=20)
+            if code == 0 and (data or path.endswith(('cluster-off', 'trip.off', 'disabled'))):
                 archive.writestr(path.lstrip('/'), data)
                 count += 1
-        _, data, _ = nbt.run('uname -a; ls -l %s %s; pidin 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine'
-                             % (root + RT_DIR, root + PLUGIN_DIR), check=False)
-        archive.writestr('overview.txt', data)
-    log('已保存 %d 个文件：%s' % (count, target_zip))
+                base = path.rsplit('/', 1)[-1]
+                if base in ('VERSION', 'most-minor', 'audio-profile', 'wheel-controls', 'display-profile', 'nbt-aa-state', 'nbt-cp-bt-mode'):
+                    meta[base] = data.decode('utf-8', 'replace').strip()
+                if path == knob_log_path:
+                    knob_text = data.decode('utf-8', 'replace')
+
+        overview_cmd = (
+            "echo '=== uname ==='; uname -a; "
+            "echo '=== RT_DIR ==='; ls -la '%s' 2>/dev/null; "
+            "echo '=== PLUGIN_DIR ==='; ls -la '%s' 2>/dev/null; "
+            "echo '=== All Plugins ==='; ls -la '%s/var/opt/hmi/data/rw/Plugins' /opt/hmi/ID5/data/ro/Plugins 2>/dev/null; "
+            "echo '=== RAM dir ==='; ls -la '%s' 2>/dev/null; "
+            "echo '=== pidin arg ==='; pidin arg 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine -e audio-owner -e display-owner -e HmiMain -e most -e MOST -e dsi -e DSI -e zbe -e ZBE"
+            % (root + RT_DIR, root + PLUGIN_DIR, root, ram_rt)
+        )
+        _, overview_data, _ = nbt.run(overview_cmd, check=False, timeout=25)
+        archive.writestr('overview.txt', overview_data)
+        count += 1
+
+        probe_cmd = (
+            "echo '=== NBT Hardware / Firmware Manifests ==='; "
+            "ls -la /fs/sda0/info/manifest_*.xml 2>/dev/null; "
+            "grep -e 'NBT' -e 'version' -e 'Version' -e 'SW' /fs/sda0/info/manifest_*.xml 2>/dev/null | sed 40q; "
+            "echo '=== DSI & MOST Libraries ==='; "
+            "ls -la /opt/sys/lib/libsys_dsi* /opt/sys/lib/libmost* /usr/lib/libdsi* /lib/libmost* 2>/dev/null; "
+            "echo '=== /dev/shmem (nbt/most/dsi) ==='; "
+            "ls -la /dev/shmem 2>/dev/null | grep -e nbt -e most -e dsi -e cp -e aa; "
+            "echo '=== nbt_knob binary info ==='; "
+            "ls -la '%s/nbt_knob' '%s/nbt_knob' 2>/dev/null; cksum '%s/nbt_knob' '%s/nbt_knob' 2>/dev/null"
+            % (root + RT_DIR, ram_rt, root + RT_DIR, ram_rt)
+        )
+        _, probe_data, _ = nbt.run(probe_cmd, check=False, timeout=25)
+        archive.writestr('system_probe.txt', probe_data)
+        count += 1
+
+        slog_cmd = (
+            "sloginfo 2>/dev/null | grep -e nbt -e NBT -e most -e MOST -e dsi -e DSI -e ZBE -e Knob -e DisplayManager -e Audio -e udio | tail -100"
+        )
+        _, slog_data, _ = nbt.run(slog_cmd, check=False, timeout=25)
+        if slog_data:
+            archive.writestr('slog_filtered.txt', slog_data)
+            count += 1
+
+        live_knob_text = live_knob_bytes.decode('utf-8', 'replace')
+        if record_knob:
+            live_report = (
+                '=== 15 秒现场旋钮/按键录制：knob.log 新增 (%d 字节) ===\n%s\n'
+                '=== 15 秒现场录制：native.log 新增 (%d 字节) ===\n%s\n'
+                % (len(live_knob_bytes), live_knob_text or '(无新增记录)',
+                   len(live_native_bytes), live_native_bytes.decode('utf-8', 'replace') or '(无新增记录)')
+            )
+            archive.writestr('live_knob_test.txt', live_report.encode('utf-8'))
+            count += 1
+
+        summary_text = _build_diag_summary(
+            meta,
+            overview_data.decode('utf-8', 'replace'),
+            knob_text,
+            live_knob_text,
+            record_knob,
+        )
+        archive.writestr('SUMMARY.txt', summary_text.encode('utf-8'))
+        count += 1
+
+    log('已保存 %d 个诊断文件（含中文体检报告 SUMMARY.txt）：%s' % (count, target_zip))
 
 
 def reboot(nbt, log):
@@ -497,7 +697,7 @@ def run_cli(args):
     try:
         if args.cli == 'logs':
             save_logs(nbt, print, args.output or 'nbt-aa-logs-%s.zip' % time.strftime('%Y%m%d-%H%M%S'),
-                      args.root)
+                      args.root, record_knob=getattr(args, 'record_knob', False))
         elif args.cli == 'install':
             install(nbt, print, args.root, force=args.force, gateway=checked_gateway(args.gateway))
         elif args.cli == 'reboot':
@@ -581,7 +781,8 @@ def run_gui(args):
             try:
                 nbt = Nbt(host, port, user, password=password or None, key_file=args.key, log=log)
                 if action == 'logs':
-                    save_logs(nbt, log, extra, args.root)
+                    target_zip, record_knob = extra
+                    save_logs(nbt, log, target_zip, args.root, record_knob=record_knob)
                 elif action == 'install':
                     install(nbt, log, args.root, gateway=gateway)
                 else:
@@ -623,11 +824,20 @@ def run_gui(args):
             start('uninstall')
 
     def do_logs():
+        record = messagebox.askyesnocancel(
+            APP_NAME,
+            '是否同时进行 15 秒「现场旋钮/按键录制」？（强烈推荐用于排查旋钮失灵）\n\n'
+            '• 点「是」：开始后请在 15 秒内依次转动 iDrive 旋钮、按下旋钮、按 BACK/MENU、拧音量/按方向盘切歌。\n'
+            '• 点「否」：仅快速保存当前静态日志与车机 MOST/DSI 环境快照。\n'
+            '• 点「取消」：取消本次操作。'
+        )
+        if record is None:
+            return
         target = filedialog.asksaveasfilename(title='保存诊断日志', defaultextension='.zip',
                                               filetypes=[('ZIP 压缩文件', '*.zip')],
                                               initialfile='nbt-aa-logs-%s.zip' % time.strftime('%Y%m%d-%H%M%S'))
         if target:
-            start('logs', target)
+            start('logs', (target, bool(record)))
 
     def do_reboot():
         if not messagebox.askyesno(APP_NAME, tr('confirm_reboot')):
@@ -715,6 +925,7 @@ def main():
     parser.add_argument('--port', type=int, default=22)
     parser.add_argument('--user', default='root')
     parser.add_argument('--output', help='logs：日志 ZIP 文件的保存路径')
+    parser.add_argument('--record-knob', action='store_true', help='logs：保存前进行 15 秒现场旋钮/按键录制')
     parser.add_argument('--force', action='store_true', help='install：重新写入所有文件')
     parser.add_argument('--gateway', default='', help='install：用于重启车机的车辆网关 IP 地址（默认自动搜索）')
     # development only: key login and installing below a test directory (e.g. in a QNX build VM)
