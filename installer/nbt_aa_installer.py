@@ -618,7 +618,78 @@ def _preflight_diag_probe(nbt, host, gateway='', root=''):
     return st
 
 
-def _format_four_layer_verdict(st, live_knob_lines=None, record_knob=False):
+def _analyze_control_and_audio(st, knob_text, live_knob_text, audio_text, carplay_text, record_knob):
+    """Distinguish raw car bus activity from signals actually forwarded to and received by CarPlay,
+    plus whether CarPlay audio actually reached the car's audio source/output."""
+    import re
+    # Latest [Knob] t=... link=... forwarded=X dropped=Y
+    link_state = 'unknown'
+    fwd_cnt, drop_cnt = None, None
+    for m in re.finditer(r'link=(\w+)\s+forwarded=(\d+)\s+dropped=(\d+)', knob_text):
+        link_state = m.group(1)
+        fwd_cnt = int(m.group(2))
+        drop_cnt = int(m.group(3))
+
+    live_lines = live_knob_text.splitlines() if record_knob else []
+    raw_knob_cnt = sum(1 for ln in live_lines if any(k in ln for k in ('fkt=C10', 'fkt=C20', 'fkt=C46', 'fkt=C47', '[Wheel]', '[Panel]')))
+    ignored_offscreen = sum(1 for ln in live_lines if 'ignored: Android Auto page not on screen' in ln)
+    ignored_wrong_ctrl = sum(1 for ln in live_lines if "ignored: not the controller's" in ln)
+    cp_fifo_ready = 'input: key lines from' in carplay_text
+
+    # Control verdict (specifically whether CarPlay receives control, not just stock iDrive)
+    if not st['proc_knob']:
+        ctrl_msg = '【失灵】nbt_knob 未运行，CarPlay 无法收到任何旋钮/按键。'
+    elif link_state == 'down':
+        ctrl_msg = '【总线未通】nbt_knob MOST link=down（高度疑似 MOST 4.2/4.4 版本不匹配），CarPlay 收不到控制。'
+    elif record_knob:
+        if raw_knob_cnt == 0:
+            ctrl_msg = '【总线未收到】15 秒内未收到原车旋钮/按键报文（link=%s，疑似 MOST 版本或控制器实例号不匹配）。' % link_state
+        elif not st['proc_cp']:
+            ctrl_msg = '【未连 CarPlay，仅测到原车旋钮】收到 %d 条原车报文，但 CarPlay 未运行，无法验证转发到 CarPlay。' % raw_knob_cnt
+        elif ignored_offscreen > 0 or ignored_wrong_ctrl > 0 or st['hidden']:
+            ctrl_msg = ('【只动了原车，未控制到 CarPlay！】收到 %d 条原车旋钮，但被拦下/窗口未切入前台'
+                        '（未在前台拦截=%d、控制器地址不匹配=%d、累计 forwarded=%s）。'
+                        % (raw_knob_cnt, ignored_offscreen, ignored_wrong_ctrl,
+                           str(fwd_cnt) if fwd_cnt is not None else '?'))
+        elif not cp_fifo_ready or (drop_cnt and not fwd_cnt):
+            ctrl_msg = ('【CarPlay 接收管道未接通】原车旋钮收到 %d 条，但 CarPlay 未连上 input.fifo'
+                        '（forwarded=%s, dropped=%s）。'
+                        % (raw_knob_cnt, str(fwd_cnt) if fwd_cnt is not None else '?',
+                           str(drop_cnt) if drop_cnt is not None else '?'))
+        else:
+            ctrl_msg = ('【控制链路通畅】原车旋钮收到 %d 条 → 已转发至 CarPlay input.fifo'
+                        '（link=%s, 累计 forwarded=%s, dropped=%s）。'
+                        % (raw_knob_cnt, link_state,
+                           str(fwd_cnt) if fwd_cnt is not None else '?',
+                           str(drop_cnt) if drop_cnt is not None else '?'))
+    else:
+        ctrl_msg = ('未做 15 秒现场录制（link=%s, 累计 forwarded=%s, dropped=%s, CarPlay FIFO=%s）。'
+                    % (link_state,
+                       str(fwd_cnt) if fwd_cnt is not None else '?',
+                       str(drop_cnt) if drop_cnt is not None else '?',
+                       '已就绪' if cp_fifo_ready else '未就绪/未连手机'))
+
+    # Audio verdict (whether CarPlay audio actually routed to car source/amplifier)
+    src_matches = re.findall(r'\[Source\]\s+[0-9A-Fa-f]{2}\s+->\s+([0-9A-Fa-f]{2})', knob_text)
+    last_src = src_matches[-1].upper() if src_matches else '?'
+    cp_has_a2i = any(k in carplay_text.lower() for k in ('input_stereo_3', 'input_multich_0', 'a2i'))
+    cp_has_drops = 'dropped' in carplay_text.lower() and '0 dropped' not in carplay_text.lower()
+    b8_ok = 'B8 acquired' in audio_text
+    if not st['proc_cp']:
+        audio_msg = '当前未运行 CarPlay（车机最近音源=%s）。' % last_src
+    elif st.get('layout') == 'ZH_LEGACY':
+        audio_msg = ('车机音源=%s | B8 切入=%s | CarPlay 音频输出=%s%s'
+                     % (last_src, '成功' if b8_ok else '未确认', '已打开' if cp_has_a2i else '未见输出(无声线索!)',
+                        ' [注意：日志出现音频丢帧]' if cp_has_drops else ''))
+    else:
+        audio_msg = ('车机音源=%s | CarPlay 音频输出=%s%s'
+                     % (last_src, '已打开' if cp_has_a2i else '未见输出(无声线索!)',
+                        ' [注意：日志出现音频丢帧]' if cp_has_drops else ''))
+    return ctrl_msg, audio_msg
+
+
+def _format_four_layer_verdict(st, live_knob_lines=None, record_knob=False,
+                               knob_text='', live_knob_text='', audio_text='', carplay_text=''):
     out = ['=== 四层条件自动体检结论 ===']
     # Layer 1
     gw_desc = ('在线 (%s:6801)' % st['gateway_ip']) if st['gateway_ok'] else '未响应/休眠（不影响取日志，仅影响远程重启）'
@@ -651,17 +722,10 @@ def _format_four_layer_verdict(st, live_knob_lines=None, record_knob=False):
     out.append('[2] 插件与服务：' + l2)
     # Layer 3
     out.append('[3] 手机与界面：%s（状态：%s）' % (st['phone_verdict'], st['state_text'] or '无'))
-    # Layer 4
-    if record_knob and live_knob_lines is not None:
-        if not st['proc_knob']:
-            l4 = 'nbt_knob 未运行，无法接收旋钮/按键（请看 knob.log 报错）。'
-        elif live_knob_lines == 0:
-            l4 = '15 秒现场操作收到 0 条旋钮事件（高度疑似 MOST 4.2/4.4 版本不匹配或实例号不同）。'
-        else:
-            l4 = '15 秒现场操作收到 %d 条旋钮/按键事件（总线已通，详看 live_knob_test.txt）。' % live_knob_lines
-    else:
-        l4 = '未执行现场 15 秒按键录制（已抓取完整静态 knob.log / audio-owner.log / carplay 日志）。'
-    out.append('[4] 旋钮与控制：' + l4)
+    # Layer 4 (Control to CarPlay + Audio to Car)
+    ctrl_msg, audio_msg = _analyze_control_and_audio(st, knob_text, live_knob_text, audio_text, carplay_text, record_knob)
+    out.append('[4] 旋钮控制 CarPlay：' + ctrl_msg)
+    out.append('[5] 声音送达车机：' + audio_msg)
     return out
 
 
@@ -700,7 +764,9 @@ def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, 
     if preflight:
         live_cnt = len([ln for ln in live_knob_text.splitlines() if ln.strip()]) if record_knob else None
         lines.append('')
-        lines.extend(_format_four_layer_verdict(preflight, live_knob_lines=live_cnt, record_knob=record_knob))
+        lines.extend(_format_four_layer_verdict(
+            preflight, live_knob_lines=live_cnt, record_knob=record_knob,
+            knob_text=knob_text, live_knob_text=live_knob_text, audio_text=audio_text, carplay_text=carplay_text))
         lines.append('')
     lines += [
         '已安装版本 (VERSION): %s' % (meta.get('VERSION') or '(缺失)'),
@@ -1004,7 +1070,9 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
     if preflight:
         live_cnt = len([ln for ln in live_knob_text.splitlines() if ln.strip()]) if record_knob else None
         log('')
-        for line in _format_four_layer_verdict(preflight, live_knob_lines=live_cnt, record_knob=record_knob):
+        for line in _format_four_layer_verdict(
+                preflight, live_knob_lines=live_cnt, record_knob=record_knob,
+                knob_text=knob_text, live_knob_text=live_knob_text, audio_text=audio_text, carplay_text=carplay_text):
             log(line)
     log('已保存 %d 个诊断文件（含中文体检报告 SUMMARY.txt）：%s' % (count, target_zip))
     log('请将此 ZIP 文件直接发送给开发者分析。')
