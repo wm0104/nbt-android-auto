@@ -300,12 +300,19 @@ def localize_upstream(archive_path: Path, out_dir: Path):
         raise SystemExit('Duplicate ID in patched upstream XML')
     xml_path.write_bytes(xml_bytes)
 
-    # 2. Patch slot/boot.sh: ONLY add MOST 4.2 override (export NBT_MOST_MINOR=2) for 001 NBT knob
+    # 2. Patch slot/boot.sh: read $P/most-minor dynamically (supports both MOST 4.2 old NBT and MOST 4.4 newer NBT)
     boot_path = out_dir / 'slot/boot.sh'
     boot_str = boot_path.read_text(encoding='utf-8').replace('\r\n', '\n')
     assert 'exec >> $LOG 2>&1\n' in boot_str
+    most_hook = (
+        'exec >> $LOG 2>&1\n'
+        'if test -f $P/most-minor; then\n'
+        '  MOST_MINOR=`sed 1q $P/most-minor`\n'
+        '  case "$MOST_MINOR" in \'\'|*[!0-9]*) ;; *) export NBT_MOST_MINOR="$MOST_MINOR" ;; esac\n'
+        'fi\n'
+    )
     if 'NBT_MOST_MINOR' not in boot_str:
-        boot_str = boot_str.replace('exec >> $LOG 2>&1\n', 'exec >> $LOG 2>&1\nexport NBT_MOST_MINOR=2\n', 1)
+        boot_str = boot_str.replace('exec >> $LOG 2>&1\n', most_hook, 1)
     boot_path.write_bytes(boot_str.encode('utf-8'))
 
     # 3. Patch slot/NbtAndroidAuto_ALL_Texts.zip with UTF-8 Chinese for all locales + zh-CN.txt + zh-TW.txt
@@ -349,10 +356,10 @@ def localize_upstream(archive_path: Path, out_dir: Path):
         'static_models_added': len(added_texts),
         'xml_pure_ascii': True,
         'entry': 'OnlineServices',
-        'most_minor': 2,
+        'most_minor': 'auto',
     }
     (out_dir / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    print(f'OK! Generated {out_dir} ({OUT_VERSION}): {len(orig_keys)-1} dynamic IDs + {len(added_texts)} static Unicode models (OnlineServices + MOST 4.2), XML 100% ASCII.')
+    print(f'OK! Generated {out_dir} ({OUT_VERSION}): {len(orig_keys)-1} dynamic IDs + {len(added_texts)} static Unicode models (OnlineServices + dynamic MOST 4.2/4.4), XML 100% ASCII.')
 
 
 def main():

@@ -337,7 +337,43 @@ def _install_plugin_folder_atomic(nbt, log, root, entries, force):
     log('  %s：已原子更新插件加载器与清单' % PLUGIN_DIR)
 
 
-def _install_slots(nbt, log, manifest, root='', force=False, gateway=''):
+def detect_most_minor(nbt, log, knob_bin):
+    """Read-only passive MOST version probe using `nbt_knob --trace --seconds 2`.
+    Never sends any keys, audio, or Bluetooth commands. Returns '4', '2', or None."""
+    if not knob_bin:
+        return None
+    for minor in ('4', '2'):
+        log('  正在只读探测车辆 MOST 4.%s 接口（2 秒）...' % minor)
+        cmd = (
+            "rm -f /fs/ram3/nbt-most-probe.fifo; "
+            "NBT_MOST_MINOR=%s LD_LIBRARY_PATH=/opt/sys/lib:/lib:/usr/lib "
+            "'%s' --trace --seconds 2 --fifo /fs/ram3/nbt-most-probe.fifo 2>&1; "
+            "rm -f /fs/ram3/nbt-most-probe.fifo" % (minor, knob_bin)
+        )
+        _, out, _ = _safe_run(nbt, cmd, timeout=10)
+        txt = out.decode('utf-8', 'replace')
+        if '[MOST] link up' in txt or 'link=up' in txt:
+            log('  ✓ 自动探测成功：本车 MOST 接口为 4.%s' % minor)
+            return minor
+    log('  ! 自动探测未收到 MOST link up（可能点火开关未开或总线休眠），保持当前配置。')
+    return None
+
+
+def _apply_most_setting(nbt, log, root, most_mode, knob_bin):
+    if root:
+        return
+    target_file = RT_DIR + '/most-minor'
+    if most_mode in ('2', '4'):
+        nbt.put((most_mode + '\n').encode('ascii'), target_file, '644')
+        log('  已按手动选择写入 MOST 4.%s 配置（most-minor=%s）' % (most_mode, most_mode))
+    elif most_mode == 'auto':
+        detected = detect_most_minor(nbt, log, knob_bin)
+        if detected:
+            nbt.put((detected + '\n').encode('ascii'), target_file, '644')
+            log('  已写入自动识别的 MOST 4.%s 配置（most-minor=%s）' % (detected, detected))
+
+
+def _install_slots(nbt, log, manifest, root='', force=False, gateway='', most_mode='auto'):
     log('安装包（上游 A/B 槽位汉化版）%s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
     preflight(nbt, log, root)
     nbt.run("chmod 700 '%s'" % (root + RT_DIR))
@@ -378,11 +414,12 @@ def _install_slots(nbt, log, manifest, root='', force=False, gateway=''):
 
     _install_plugin_folder_atomic(nbt, log, root, plugin, force)
 
-    # Clean up legacy single-folder runtime files when switching from old layout (keep gateway/logs/settings)
+    # Clean up legacy single-folder runtime files when switching from old layout (keep gateway/most-minor/logs/settings)
     legacy_names = sorted({e['path'].split('/')[-1] for e in rest if e['path'].startswith(slot_dir + '/')}
-                          | {'VERSION', 'audio-owner.sh', 'display-owner.sh', 'most-minor', 'audio-profile',
+                          | {'VERSION', 'audio-owner.sh', 'display-owner.sh', 'audio-profile',
                              'wheel-controls', 'display-profile'})
     nbt.run("cd '%s' && rm -f %s" % (root + RT_DIR, ' '.join("'%s'" % n for n in legacy_names)), check=False)
+    _apply_most_setting(nbt, log, root, most_mode, slot_dir + '/nbt_knob')
     if not root:
         nbt.run("rm -f '%s/%s'" % (SLOT_LINK, SLOT_MARK), check=False)
     dpi = root + RT_DIR + '/vid.dpi'
@@ -396,10 +433,10 @@ def _install_slots(nbt, log, manifest, root='', force=False, gateway=''):
     log(tr('done_install'))
 
 
-def install(nbt, log, root='', force=False, gateway='', payload_name='payload'):
+def install(nbt, log, root='', force=False, gateway='', payload_name='payload', most_mode='auto'):
     manifest = load_manifest(payload_name)
     if manifest.get('layout') == 'slots':
-        _install_slots(nbt, log, manifest, root=root, force=force, gateway=gateway)
+        _install_slots(nbt, log, manifest, root=root, force=force, gateway=gateway, most_mode=most_mode)
         return
 
     log('安装包（早期 001 老 NBT 兼容版）%s，共 %d 个文件' % (manifest.get('version', '?'), len(manifest['files'])))
@@ -454,6 +491,8 @@ def install(nbt, log, root='', force=False, gateway='', payload_name='payload'):
             else:
                 log(tr('gateway_missing'))
     nbt.run("echo '%s' > '%s/VERSION'" % (manifest.get('version', '?'), root + RT_DIR))
+    if most_mode in ('2', '4'):
+        _apply_most_setting(nbt, log, root, most_mode, RT_DIR + '/nbt_knob')
     apply_sport_gauges_coexistence(nbt, log, root)
     _, out, _ = nbt.run("ls -l '%s' '%s'" % (root + RT_DIR, root + PLUGIN_DIR), check=False)
     log(out.decode('utf-8', 'replace').rstrip())
@@ -618,79 +657,111 @@ def _preflight_diag_probe(nbt, host, gateway='', root=''):
     return st
 
 
-def _analyze_control_and_audio(st, knob_text, live_knob_text, audio_text, carplay_text, record_knob):
-    """Distinguish raw car bus activity from signals actually forwarded to and received by CarPlay,
-    plus whether CarPlay audio actually reached the car's audio source/output."""
+def _analyze_control_and_audio(st, knob_text, live_knob_text, audio_text, carplay_text, record_knob,
+                               plugin_text='', decoder_text='', detected_most=None):
+    """Cross-car 6-point diagnostic analyzer based on real-car verified failure modes:
+    1) Entry/XML/OE takeover, 2) MOST 4.2 vs 4.4 link + passive probe, 3) Controller protocol (E5/01 vs E5/03) & tilts,
+    4) Control forwarding to CarPlay input.fifo, 5) Audio source (F3/F6/B8) & drop rate, 6) Video resolution & window."""
     import re
-    # Latest [Knob] t=... link=... forwarded=X dropped=Y
+    # MOST version & link state
+    m_ver = re.findall(r'DSYSMOSTServer\s+([0-9]+\.[0-9]+)', knob_text)
+    most_opened = m_ver[-1] if m_ver else '?'
     link_state = 'unknown'
     fwd_cnt, drop_cnt = None, None
     for m in re.finditer(r'link=(\w+)\s+forwarded=(\d+)\s+dropped=(\d+)', knob_text):
         link_state = m.group(1)
         fwd_cnt = int(m.group(2))
         drop_cnt = int(m.group(3))
+    if link_state == 'unknown' and '[MOST] link up' in knob_text:
+        link_state = 'up'
+
+    # Controller protocol detection (old E5/01 C10/C20 vs newer E5/03 C46/C47)
+    has_e501 = 'E5/01' in knob_text or 'fkt=C10' in knob_text or 'fkt=C20' in knob_text
+    has_e503 = 'E5/03' in knob_text or 'fkt=C46' in knob_text or 'fkt=C47' in knob_text
+    ctrl_proto = 'E5/01老协议(C10/C20)' if has_e501 else ('E5/03新协议(C46/C47)' if has_e503 else '未观测到')
 
     live_lines = live_knob_text.splitlines() if record_knob else []
-    raw_knob_cnt = sum(1 for ln in live_lines if any(k in ln for k in ('fkt=C10', 'fkt=C20', 'fkt=C46', 'fkt=C47', '[Wheel]', '[Panel]')))
+    raw_knob_cnt = sum(1 for ln in live_lines if any(k in ln for k in ('fkt=C10', 'fkt=C20', 'fkt=C46', 'fkt=C47', 'ROTARY', 'PUSH', 'TILT_', '[Wheel]', '[Panel]')))
+    tilt_cnt = sum(1 for ln in live_lines if 'TILT_' in ln)
     ignored_offscreen = sum(1 for ln in live_lines if 'ignored: Android Auto page not on screen' in ln)
     ignored_wrong_ctrl = sum(1 for ln in live_lines if "ignored: not the controller's" in ln)
     cp_fifo_ready = 'input: key lines from' in carplay_text
 
     # Control verdict (specifically whether CarPlay receives control, not just stock iDrive)
+    most_hint = ''
+    if detected_most:
+        most_hint = ' [实测本车支持 MOST 4.%s! 请切换 MOST 4.%s 重刷]' % (detected_most, detected_most)
     if not st['proc_knob']:
         ctrl_msg = '【失灵】nbt_knob 未运行，CarPlay 无法收到任何旋钮/按键。'
-    elif link_state == 'down':
-        ctrl_msg = '【总线未通】nbt_knob MOST link=down（高度疑似 MOST 4.2/4.4 版本不匹配），CarPlay 收不到控制。'
+    elif link_state in ('down', 'detached'):
+        ctrl_msg = ('【MOST 总线未通】当前尝试 MOST %s 但 link=%s（旋钮/长按BACK全失灵）。%s'
+                    % (most_opened, link_state, most_hint))
     elif record_knob:
         if raw_knob_cnt == 0:
-            ctrl_msg = '【总线未收到】15 秒内未收到原车旋钮/按键报文（link=%s，疑似 MOST 版本或控制器实例号不匹配）。' % link_state
+            ctrl_msg = '【总线未收到】MOST %s link=%s，但 15 秒内收到 0 条旋钮/按键报文（协议=%s）。%s' % (most_opened, link_state, ctrl_proto, most_hint)
         elif not st['proc_cp']:
-            ctrl_msg = '【未连 CarPlay，仅测到原车旋钮】收到 %d 条原车报文，但 CarPlay 未运行，无法验证转发到 CarPlay。' % raw_knob_cnt
+            ctrl_msg = '【未连 CarPlay，仅测到原车旋钮】MOST %s link=%s 协议=%s，收到 %d 条原车报文（未运行 CarPlay，无法验证转发）。' % (most_opened, link_state, ctrl_proto, raw_knob_cnt)
         elif ignored_offscreen > 0 or ignored_wrong_ctrl > 0 or st['hidden']:
-            ctrl_msg = ('【只动了原车，未控制到 CarPlay！】收到 %d 条原车旋钮，但被拦下/窗口未切入前台'
-                        '（未在前台拦截=%d、控制器地址不匹配=%d、累计 forwarded=%s）。'
-                        % (raw_knob_cnt, ignored_offscreen, ignored_wrong_ctrl,
+            ctrl_msg = ('【只动了原车，未控制到 CarPlay！】MOST %s 协议=%s，收到 %d 条原车旋钮（拨动=%d），'
+                        '但被拦下/窗口未进前台（未在前台拦截=%d、控制器地址不匹配=%d、累计 forwarded=%s）。'
+                        % (most_opened, ctrl_proto, raw_knob_cnt, tilt_cnt, ignored_offscreen, ignored_wrong_ctrl,
                            str(fwd_cnt) if fwd_cnt is not None else '?'))
         elif not cp_fifo_ready or (drop_cnt and not fwd_cnt):
-            ctrl_msg = ('【CarPlay 接收管道未接通】原车旋钮收到 %d 条，但 CarPlay 未连上 input.fifo'
+            ctrl_msg = ('【CarPlay 接收管道未接通】MOST %s 协议=%s，原车旋钮收到 %d 条，但 CarPlay 未连上 input.fifo'
                         '（forwarded=%s, dropped=%s）。'
-                        % (raw_knob_cnt, str(fwd_cnt) if fwd_cnt is not None else '?',
+                        % (most_opened, ctrl_proto, raw_knob_cnt,
+                           str(fwd_cnt) if fwd_cnt is not None else '?',
                            str(drop_cnt) if drop_cnt is not None else '?'))
         else:
-            ctrl_msg = ('【控制链路通畅】原车旋钮收到 %d 条 → 已转发至 CarPlay input.fifo'
-                        '（link=%s, 累计 forwarded=%s, dropped=%s）。'
-                        % (raw_knob_cnt, link_state,
+            ctrl_msg = ('【控制链路通畅】MOST %s link=%s 协议=%s，15秒收到 %d 条（拨动=%d）→ 已转发至 CarPlay input.fifo'
+                        '（累计 forwarded=%s, dropped=%s）。'
+                        % (most_opened, link_state, ctrl_proto, raw_knob_cnt, tilt_cnt,
                            str(fwd_cnt) if fwd_cnt is not None else '?',
                            str(drop_cnt) if drop_cnt is not None else '?'))
     else:
-        ctrl_msg = ('未做 15 秒现场录制（link=%s, 累计 forwarded=%s, dropped=%s, CarPlay FIFO=%s）。'
-                    % (link_state,
+        ctrl_msg = ('MOST %s link=%s 协议=%s（未做15秒录制；累计 forwarded=%s, dropped=%s, CarPlay FIFO=%s）。%s'
+                    % (most_opened, link_state, ctrl_proto,
                        str(fwd_cnt) if fwd_cnt is not None else '?',
                        str(drop_cnt) if drop_cnt is not None else '?',
-                       '已就绪' if cp_fifo_ready else '未就绪/未连手机'))
+                       '已就绪' if cp_fifo_ready else '未就绪/未连手机', most_hint))
 
-    # Audio verdict (whether CarPlay audio actually routed to car source/amplifier)
+    # Audio verdict (source switch F3/F6/B8 + actual a2i output + exact frame drop rate)
     src_matches = re.findall(r'\[Source\]\s+[0-9A-Fa-f]{2}\s+->\s+([0-9A-Fa-f]{2})', knob_text)
     last_src = src_matches[-1].upper() if src_matches else '?'
-    cp_has_a2i = any(k in carplay_text.lower() for k in ('input_stereo_3', 'input_multich_0', 'a2i'))
-    cp_has_drops = 'dropped' in carplay_text.lower() and '0 dropped' not in carplay_text.lower()
+    src_fail = re.findall(r'switch to ([A-Za-z0-9]+) requested.*FAILED', knob_text)
+    a2i_m = re.findall(r'main output\s+(\S+)\s+open', carplay_text)
+    a2i_out = a2i_m[-1] if a2i_m else ('已打开' if any(k in carplay_text.lower() for k in ('input_stereo_3', 'input_multich_0', 'a2i')) else '未见输出')
+    drop_m = re.findall(r'in\s+(\d+)\s+out\s+(\d+)\s+queued\s+\d+\s+dry\s+\d+\s+dropped\s+(\d+)\s+frames', carplay_text)
+    drop_desc = ''
+    if drop_m:
+        fin, fout, fdrop = (int(x) for x in drop_m[-1])
+        pct = (100.0 * fdrop / fin) if fin > 0 else 0.0
+        drop_desc = ' | 音频丢帧=%d/%d (%.1f%%)' % (fdrop, fin, pct)
     b8_ok = 'B8 acquired' in audio_text
+    fail_desc = (' [!] 音源切换失败:%s' % ','.join(sorted(set(src_fail)))) if src_fail else ''
     if not st['proc_cp']:
-        audio_msg = '当前未运行 CarPlay（车机最近音源=%s）。' % last_src
+        audio_msg = '当前未运行 CarPlay（车机最近音源=%s%s）。' % (last_src, fail_desc)
     elif st.get('layout') == 'ZH_LEGACY':
-        audio_msg = ('车机音源=%s | B8 切入=%s | CarPlay 音频输出=%s%s'
-                     % (last_src, '成功' if b8_ok else '未确认', '已打开' if cp_has_a2i else '未见输出(无声线索!)',
-                        ' [注意：日志出现音频丢帧]' if cp_has_drops else ''))
+        audio_msg = '车机音源=%s | B8切入=%s | 输出=%s%s%s' % (last_src, '成功' if b8_ok else '未确认', a2i_out, drop_desc, fail_desc)
     else:
-        audio_msg = ('车机音源=%s | CarPlay 音频输出=%s%s'
-                     % (last_src, '已打开' if cp_has_a2i else '未见输出(无声线索!)',
-                        ' [注意：日志出现音频丢帧]' if cp_has_drops else ''))
-    return ctrl_msg, audio_msg
+        audio_msg = '车机音源=%s | 输出=%s%s%s' % (last_src, a2i_out, drop_desc, fail_desc)
+
+    # Entry / XML / OE takeover verdict
+    entry_notes = []
+    if 'oe resolve:' in plugin_text and '-> FAIL' in plugin_text:
+        entry_notes.append('老车无 OE 多媒体模块(oe resolve FAIL，需用互联驾驶 OnlineServices 入口)')
+    if 'show request not taken' in plugin_text:
+        entry_notes.append('[!] 出现 show request not taken（高度疑似 NbtAndroidAuto.xml 解析失败或菜单未注册!）')
+    res_m = re.findall(r'hw:\s+stream\s+(\d+x\d+)', decoder_text)
+    if res_m:
+        entry_notes.append('硬解分辨率=%s' % res_m[-1])
+    return ctrl_msg, audio_msg, '；'.join(entry_notes)
 
 
 def _format_four_layer_verdict(st, live_knob_lines=None, record_knob=False,
-                               knob_text='', live_knob_text='', audio_text='', carplay_text=''):
-    out = ['=== 四层条件自动体检结论 ===']
+                               knob_text='', live_knob_text='', audio_text='', carplay_text='',
+                               plugin_text='', decoder_text='', detected_most=None):
+    out = ['=== 六项跨车全链路自动体检结论 ===']
     # Layer 1
     gw_desc = ('在线 (%s:6801)' % st['gateway_ip']) if st['gateway_ok'] else '未响应/休眠（不影响取日志，仅影响远程重启）'
     out.append('[1] 车机与网关：SSH 连通正常 | ZGW 网关：%s' % gw_desc)
@@ -719,13 +790,17 @@ def _format_four_layer_verdict(st, live_knob_lines=None, record_knob=False,
         l2 += ' | 版本/槽位：%s' % st['slot_ver']
     if st['has_nbtaad']:
         l2 += ' [注意：检测到 NbtAad 插件，可能存在冲突]'
-    out.append('[2] 插件与服务：' + l2)
+    ctrl_msg, audio_msg, entry_extra = _analyze_control_and_audio(
+        st, knob_text, live_knob_text, audio_text, carplay_text, record_knob,
+        plugin_text=plugin_text, decoder_text=decoder_text, detected_most=detected_most)
+    if entry_extra:
+        l2 += ' | ' + entry_extra
+    out.append('[2] 插件、入口与画面：' + l2)
     # Layer 3
     out.append('[3] 手机与界面：%s（状态：%s）' % (st['phone_verdict'], st['state_text'] or '无'))
-    # Layer 4 (Control to CarPlay + Audio to Car)
-    ctrl_msg, audio_msg = _analyze_control_and_audio(st, knob_text, live_knob_text, audio_text, carplay_text, record_knob)
-    out.append('[4] 旋钮控制 CarPlay：' + ctrl_msg)
-    out.append('[5] 声音送达车机：' + audio_msg)
+    # Layer 4 & 5
+    out.append('[4] MOST 与旋钮控制 CarPlay：' + ctrl_msg)
+    out.append('[5] 声音送达车机与丢帧：' + audio_msg)
     return out
 
 
@@ -756,7 +831,8 @@ def _file_size(nbt, path):
     return 0
 
 
-def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, carplay_text, live_knob_text, record_knob, preflight=None):
+def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, carplay_text, live_knob_text, record_knob,
+                        preflight=None, plugin_text='', decoder_text='', detected_most=None):
     lines = [
         '=== NBT CarPlay / Android Auto 车机全项诊断体检报告 ===',
         '采集时间: %s' % time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -766,7 +842,8 @@ def _build_diag_summary(meta, overview_text, probe_text, knob_text, audio_text, 
         lines.append('')
         lines.extend(_format_four_layer_verdict(
             preflight, live_knob_lines=live_cnt, record_knob=record_knob,
-            knob_text=knob_text, live_knob_text=live_knob_text, audio_text=audio_text, carplay_text=carplay_text))
+            knob_text=knob_text, live_knob_text=live_knob_text, audio_text=audio_text, carplay_text=carplay_text,
+            plugin_text=plugin_text, decoder_text=decoder_text, detected_most=detected_most))
         lines.append('')
     lines += [
         '已安装版本 (VERSION): %s' % (meta.get('VERSION') or '(缺失)'),
@@ -965,6 +1042,9 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
     knob_text = ''
     audio_text = ''
     carplay_text = ''
+    plugin_text = ''
+    decoder_text = ''
+    detected_most = None
     with zipfile.ZipFile(target_zip, 'w', zipfile.ZIP_DEFLATED) as archive:
         for path in sources:
             code, data, _ = _safe_run(nbt, "cat '%s' 2>/dev/null" % path, timeout=20)
@@ -976,10 +1056,14 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
                     meta[base] = data.decode('utf-8', 'replace').strip()
                 if path == knob_log_path:
                     knob_text = data.decode('utf-8', 'replace')
+                elif path == '/fs/ram3/nbt-aa-plugin.log':
+                    plugin_text = data.decode('utf-8', 'replace')
                 elif path == ram_rt + '/audio-owner.log':
                     audio_text = data.decode('utf-8', 'replace')
                 elif not carplay_text and base.startswith('carplay-') and base.endswith('.log'):
                     carplay_text = data.decode('utf-8', 'replace')
+                elif not decoder_text and base.startswith('nbt_decoder') and base.endswith('.log'):
+                    decoder_text = data.decode('utf-8', 'replace')
 
         # Save knob.log head (startup MOST/DSI handshake) + tail (fast, never aborts zip on timeout)
         _, knob_head_data, _ = _safe_run(nbt, "sed 200q '%s' 2>/dev/null" % knob_log_path, timeout=20)
@@ -996,6 +1080,11 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             count += 1
         if not knob_text:
             knob_text = (knob_head_data.decode('utf-8', 'replace') + '\n' + knob_tail_data.decode('utf-8', 'replace')).strip()
+
+        # If MOST link failed (detached/down), passively probe 4.4 vs 4.2 so SUMMARY.txt pinpoints exact fix!
+        if not root and ('link=detached' in knob_text or 'link=down' in knob_text) and '[MOST] link up' not in knob_text:
+            log('检测到当前 MOST 总线未连通，正在自动只读探测本车支持的 MOST 版本（4.4 / 4.2）...')
+            detected_most = detect_most_minor(nbt, log, ram_rt + '/nbt_knob')
 
         overview_cmd = (
             "echo '=== uname ==='; uname -a; "
@@ -1028,9 +1117,11 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             "usb -v 2>/dev/null | grep -e 'Device Address' -e 'Vendor' -e 'Product' -e 'Class' -e 'Apple' -e 'iPhone' | sed 60q; "
             "echo '=== /dev/shmem (nbt/most/dsi) ==='; "
             "ls -la /dev/shmem 2>/dev/null | grep -e nbt -e most -e dsi -e cp -e aa; "
+            "echo '=== Active XML applicationType ==='; "
+            "grep -e 'applicationType' '%s/NbtAndroidAuto.xml' '%s/slot-a/NbtAndroidAuto.xml' '%s/slot-b/NbtAndroidAuto.xml' 2>/dev/null; "
             "echo '=== nbt_knob binary info ==='; "
             "ls -la '%s/nbt_knob' '%s/nbt_knob' 2>/dev/null; cksum '%s/nbt_knob' '%s/nbt_knob' 2>/dev/null"
-            % (ram_rt, ram_rt, root + RT_DIR, root + RT_DIR, root + RT_DIR, ram_rt, root + RT_DIR, ram_rt)
+            % (ram_rt, ram_rt, root + RT_DIR, root + RT_DIR, root + PLUGIN_DIR, root + RT_DIR, root + RT_DIR, root + RT_DIR, ram_rt, root + RT_DIR, ram_rt)
         )
         _, probe_data, _ = _safe_run(nbt, probe_cmd, timeout=25)
         archive.writestr('system_probe.txt', probe_data or b'(system_probe timeout)\n')
@@ -1063,6 +1154,9 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
             live_knob_text,
             record_knob,
             preflight=preflight,
+            plugin_text=plugin_text,
+            decoder_text=decoder_text,
+            detected_most=detected_most,
         )
         archive.writestr('SUMMARY.txt', summary_text.encode('utf-8'))
         count += 1
@@ -1072,7 +1166,8 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
         log('')
         for line in _format_four_layer_verdict(
                 preflight, live_knob_lines=live_cnt, record_knob=record_knob,
-                knob_text=knob_text, live_knob_text=live_knob_text, audio_text=audio_text, carplay_text=carplay_text):
+                knob_text=knob_text, live_knob_text=live_knob_text, audio_text=audio_text, carplay_text=carplay_text,
+                plugin_text=plugin_text, decoder_text=decoder_text, detected_most=detected_most):
             log(line)
     log('已保存 %d 个诊断文件（含中文体检报告 SUMMARY.txt）：%s' % (count, target_zip))
     log('请将此 ZIP 文件直接发送给开发者分析。')
@@ -1211,17 +1306,29 @@ def run_gui(args):
     ttk.Label(frame, text='选择刷入版本').grid(row=6, column=0, sticky='w', pady=2)
     fields['profile'] = tk.StringVar(value=profiles[0][1] if profiles else '')
     profile_combo = ttk.Combobox(frame, textvariable=fields['profile'],
-                                 values=[label for _, label in profiles], state='readonly', width=48)
+                                 values=[label for _, label in profiles], state='readonly', width=44)
     profile_combo.grid(row=6, column=1, columnspan=3, sticky='w', pady=2)
 
+    most_choices = [
+        ('auto', '自动探测（推荐，兼容 4.2 与 4.4）'),
+        ('2', 'MOST 4.2（早期 001 老 NBT）'),
+        ('4', 'MOST 4.4（新款 NBT）'),
+    ]
+    most_map = {label: code for code, label in most_choices}
+    ttk.Label(frame, text='MOST 控制接口').grid(row=7, column=0, sticky='w', pady=2)
+    fields['most'] = tk.StringVar(value=most_choices[0][1])
+    most_combo = ttk.Combobox(frame, textvariable=fields['most'],
+                              values=[label for _, label in most_choices], state='readonly', width=44)
+    most_combo.grid(row=7, column=1, columnspan=3, sticky='w', pady=2)
+
     buttons = ttk.Frame(frame)
-    buttons.grid(row=7, column=0, columnspan=4, sticky='w', pady=10)
+    buttons.grid(row=8, column=0, columnspan=4, sticky='w', pady=10)
     output = scrolledtext.ScrolledText(frame, height=16, state='disabled', font=('Courier', 9))
-    output.grid(row=8, column=0, columnspan=4, sticky='nsew')
-    frame.rowconfigure(8, weight=1)
+    output.grid(row=9, column=0, columnspan=4, sticky='nsew')
+    frame.rowconfigure(9, weight=1)
     frame.columnconfigure(3, weight=1)
     messages = queue.Queue()
-    widgets = [profile_combo]
+    widgets = [profile_combo, most_combo]
 
     def log(text):
         messages.put(str(text))
@@ -1231,7 +1338,7 @@ def run_gui(args):
             item = messages.get()
             if item == '\0done':
                 for widget in widgets:
-                    widget.configure(state='normal')
+                    widget.configure(state='readonly' if isinstance(widget, ttk.Combobox) else 'normal')
                 continue
             if item.startswith('\0gateway '):
                 fields['gateway'].set(item.split(' ', 1)[1])
@@ -1286,7 +1393,8 @@ def run_gui(args):
                     save_logs(nbt, log, target_zip, args.root, record_knob=record_knob,
                               host=host, gateway=gateway, ask_no_iphone=ask_no_iphone_ui)
                 elif action == 'install':
-                    install(nbt, log, args.root, gateway=gateway, payload_name=extra or 'payload')
+                    pname, mmode = extra if isinstance(extra, tuple) else (extra or 'payload', 'auto')
+                    install(nbt, log, args.root, gateway=gateway, payload_name=pname, most_mode=mmode)
                 else:
                     uninstall(nbt, log, args.root)
             except InstallError as exc:
@@ -1376,18 +1484,18 @@ def run_gui(args):
 
     def do_install():
         chosen = profile_map.get(fields['profile'].get(), 'payload')
+        mmode = most_map.get(fields['most'].get(), 'auto')
         if chosen == 'payload_upstream':
             ok = messagebox.askyesno(
                 APP_NAME,
-                '即将刷入【上游最新 2026.12.14.48 A/B 槽位汉化版】。\n\n'
-                '• 会自动清理老版残留并保留网关配置；\n'
-                '• 该版本尚未在早期 001 老 NBT 实车验证，如遇无声音或旋钮失灵，'
-                '可随时切换回「早期 001 老 NBT 兼容中文版」重新刷入恢复。\n\n'
+                '即将刷入【2026.12.14.48 中文版（上游最新）】。\n\n'
+                '• 会自动清理老版残留、保留网关配置，并按所选方式配置 MOST 接口；\n'
+                '• 如在老车上出现异常，可随时切回「2026.12.04 中文版」重新刷入恢复。\n\n'
                 '确定继续安装吗？'
             )
             if not ok:
                 return
-        start('install', chosen)
+        start('install', (chosen, mmode))
 
     for column, (key, command) in enumerate([('install', do_install), ('uninstall', do_uninstall),
                                              ('logs', do_logs), ('reboot', do_reboot)]):
