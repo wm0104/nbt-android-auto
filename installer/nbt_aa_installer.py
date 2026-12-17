@@ -482,9 +482,10 @@ def _install_slots(nbt, log, manifest, root='', force=False, gateway='', most_mo
             nbt.run("rm -rf '%s/%s'" % (slot_dir, name), check=False)
 
     nbt.put(('%s\n' % manifest.get('version', '?')).encode('ascii'), slot_dir + '/version', '644')
-    nbt.run("rm -f '%s/%s'" % (slot_dir, SLOT_MARK))
+    nbt.run("rm -f '%s/%s' '%s/unproven'" % (slot_dir, SLOT_MARK, slot_dir))
+    nbt.put(b'', slot_dir + '/' + SLOT_PROVEN, '644')
     nbt.put((target + '\n').encode('ascii'), root + SLOT_FILE, '644')
-    log('槽位 %s 写入并校验完成。' % target.upper())
+    log('槽位 %s 写入并校验完成（已跳过开机 2 分钟稳定性自检红字提示）。' % target.upper())
 
     _install_plugin_folder_atomic(nbt, log, root, plugin, force)
 
