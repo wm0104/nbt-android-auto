@@ -477,4 +477,17 @@ legacy_step
 expect_builds 3
 ok 'timestamped .48 knob.log source table lines trigger wake and B8 loss recovery'
 
+fresh_case
+export NBT_VOL_SHM="$CASE/nbt-cp-call"
+LEGACY_VOL_SHM="$NBT_VOL_SHM"
+dd if=/dev/zero of="$LEGACY_VOL_SHM" bs=32832 count=1 2>/dev/null
+echo 13 >"$P/vol-pos"
+legacy_init
+connect_phone
+test "$legacy_vol_synced" = 1 || fail 'saved volume was not restored on boot'
+test "$(ls -ln "$LEGACY_VOL_SHM" | awk '{print $5}')" = 32832 || fail 'shm file size changed'
+test "$(od -An -tu1 -j 24 -N 1 "$LEGACY_VOL_SHM" | tr -d ' \n')" = 196 || fail 'saved volume byte 24 mismatch'
+grep -q 'NBT_VOL_OFF=1' "$OWNER" || fail 'legacy_command missing NBT_VOL_OFF=1'
+ok 'saved vol-pos restores atten byte 24 on boot and passes NBT_VOL_OFF=1 to trace helper'
+
 echo "$passes legacy audio lifecycle checks passed"

@@ -8,12 +8,15 @@ segments, imports, or unwind tables:
        (with matching .eh_frame CFI update at 0x242d8)
      - Updates onVolKnob's PANEL_NEXT/PANEL_PREVIOUS check (0x0804c641) to call wheelAllowed()
        so NBT_WHEEL_AUX_ONLY=0 unlocks center-console |<< / >>| track buttons on B8 too
-  2. vol3 (zero-process B8 30-step dynamic volume-to-zero):
+  2. vol3 (zero-process B8 30-step dynamic volume-to-zero with persistent memory):
      - Reuses dead MOST 4.2 onVolume (0x0804c790, 998B) + dead Client::logHealth (0x08061e8a, 713B)
-     - Reuses dead onVolume rodata (0x08068510, 161B) + dead onVolume::ignored BSS (0x08070508)
+     - Reuses dead onVolume rodata (0x08068510, 160B) + dead onVolume::ignored BSS (0x08070508)
      - Retargets route 20/00 C08 -> 15/-1/-1 (coexists cleanly with onVolKnob 15/0C and onWheel 15/02)
      - Hooks sourceNotification Client::send (0x080515d1) to also subscribe/unsubscribe 3002 15/0C
-       and reset atten=0 on exit
+       unless NBT_VOL_OFF is set (so short-lived nbt_knob --trace helpers never interfere),
+       and never resets atten=0 on exit / session change / source switch
+     - Persists pos (0..30) in /var/opt/hmi/data/rw/NbtAndroidAutoRT/vol-pos across unplug/replug,
+       screen sleep/wake, source switches, and head-unit reboots
      - Handles 15/0C C01 (center-console volume knob) + 15/02 401 (steering-wheel Vol+/-) via
        30-step smooth curve to exact 0 digital silence in /dev/shmem/nbt-cp-call + 24
 
@@ -61,12 +64,14 @@ ORIG_PANEL_CHECK = bytes.fromhex('85 db 0f 88 20 01 00 00 39 de 0f 85 18 01 00 0
 # --- vol3 anchors in v2026.12.14.48 nbt_knob ---
 PLT_CALLOC = 0x080493F8
 PLT_OPEN = 0x08049428
+PLT_GETENV = 0x08049448
 PLT_DLSYM = 0x08049548
 PLT_FCLOSE = 0x08049618
 PLT_FREAD = 0x08049638
 PLT_FOPEN = 0x08049648
 PLT_WRITE = 0x080496A8
 PLT_CLOSE = 0x080496E8
+PLT_FPRINTF = 0x08049788
 PLT_STRSTR = 0x08049828
 PLT_ATOI = 0x08049858
 PLT_PRINTF = 0x08049888
@@ -76,8 +81,11 @@ FN_CLIENT_SEND = 0x0806387E
 STR_STATE_PATH = 0x080668D6
 STR_STATE_RUNNING = 0x080668EC
 STR_KIND_CARPLAY = 0x080668FA
+STR_FMT_DN = 0x08066A0C       # "%d\n"
 STR_SOURCE_PATH = 0x08066C4F
+STR_MODE_W = 0x08066C85       # "w"
 STR_MODE_R = 0x0806707F
+STR_SESSION = 0x08067BA5      # "session="
 
 BSS_G_VOL = 0x08070508  # onVolume::ignored (dead once onVolume replaced)
 
@@ -107,10 +115,11 @@ RODATA_ITEMS = [
     ('SHM_PATH', b'/dev/shmem/nbt-cp-call\x00'),
     ('LIBC_SO',  b'libc.so.3\x00'),
     ('PHONE1',   b'phone=1\x00'),
-    ('SESSION',  b'session=\x00'),
     ('FMT_LOG',  b'[Vol] pos=%d atten=%u\n\x00'),
     ('CURVE',    CURVE_BYTES),
     ('LSEEK',    b'lseek\x00'),
+    ('VOL_POS',  b'/var/opt/hmi/data/rw/NbtAndroidAutoRT/vol-pos\x00'),
+    ('ENV_OFF',  b'NBT_VOL_OFF\x00'),
 ]
 
 
@@ -226,30 +235,9 @@ def _build_vol3_code():
     a1.emit('0f b6 43 11')
     a1.emit('0f b7 53 12')
     a1.emit('3c 0c'); a1.jcc8(0x75, 'chk_wheel')
-    a1.emit('66 81 fa 01 0c'); a1.jcc8(0x74, 'matched')
-    a1.jmp('ret_epilogue')
+    a1.emit('66 81 fa 01 0c'); a1.jcc32(0x85, 'ret_epilogue')
 
-    a1.label('chk_wheel')
-    a1.emit('3c 02'); a1.jcc32(0x85, 'ret_epilogue')
-    a1.emit('66 81 fa 01 04'); a1.jcc32(0x85, 'ret_epilogue')
-
-    a1.label('matched')
-    a1.emit('8b 35'); a1.u32(BSS_G_VOL)
-    a1.emit('85 f6'); a1.jcc8(0x75, 'have_st')
-    a1.emit('c7 44 24 04 20 00 00 00')
-    a1.emit('c7 04 24 01 00 00 00')
-    a1.call_va(PLT_CALLOC)
-    a1.emit('85 c0'); a1.jcc32(0x84, 'ret_epilogue')
-    a1.emit('89 c6')
-    a1.emit('c6 46 10 1e')
-    a1.emit('89 35'); a1.u32(BSS_G_VOL)
-
-    a1.label('have_st')
-    a1.emit('8d bd 50 ff ff ff')
-    a1.emit('66 81 7b 12 01 0c')
-    a1.jcc8(0x75, 'handle_401')
-
-    # Center-console volume knob (15/0C fkt=C01)
+    # Center-console volume knob (15/0C fkt=C01): validate dir BEFORE allocating state
     a1.emit('83 7b 20 02'); a1.jcc32(0x82, 'ret_epilogue')
     a1.emit('8b 43 1c')
     a1.emit('0f b6 08')
@@ -263,23 +251,28 @@ def _build_vol3_code():
     a1.emit('6a 01 5a')
     a1.label('cnt_ok')
     a1.emit('0f af c2')
-    a1.emit('89 c3')
+    a1.emit('89 85 48 ff ff ff')
+    a1.call('vol_ensure_state')
+    a1.emit('85 f6'); a1.jcc32(0x84, 'ret_epilogue')
+    a1.emit('8d bd 50 ff ff ff')
     a1.call('vol_check_session')
     a1.emit('84 c0'); a1.jcc32(0x84, 'ret_epilogue')
-    a1.emit('89 d8')
+    a1.emit('8b 85 48 ff ff ff')
     a1.jmp('apply_step')
 
     # Steering-wheel Vol+/- (15/02 fkt=401)
-    a1.label('handle_401')
+    a1.label('chk_wheel')
+    a1.emit('3c 02'); a1.jcc32(0x85, 'ret_epilogue')
+    a1.emit('66 81 fa 01 04'); a1.jcc32(0x85, 'ret_epilogue')
     a1.emit('83 7b 20 04'); a1.jcc32(0x82, 'ret_epilogue')
     a1.emit('8b 43 1c')
     a1.emit('66 83 38 00'); a1.jcc32(0x85, 'ret_epilogue')
     a1.emit('80 78 03 01'); a1.jcc32(0x85, 'ret_epilogue')
     a1.emit('0f b6 48 02')
     a1.emit('84 c9'); a1.jcc8(0x75, 'w_pressed')
+    a1.emit('8b 35'); a1.u32(BSS_G_VOL)
+    a1.emit('85 f6'); a1.jcc32(0x84, 'ret_epilogue')
     a1.emit('c6 46 12 00')
-    a1.emit('80 7e 11 00'); a1.jcc32(0x84, 'ret_epilogue')
-    a1.call('vol_check_session')
     a1.jmp('ret_epilogue')
 
     a1.label('w_pressed')
@@ -287,6 +280,9 @@ def _build_vol3_code():
     a1.emit('83 f9 01'); a1.jcc32(0x87, 'ret_epilogue')
     a1.emit('8d 44 09 ff')
     a1.emit('89 85 48 ff ff ff')
+    a1.call('vol_ensure_state')
+    a1.emit('85 f6'); a1.jcc32(0x84, 'ret_epilogue')
+    a1.emit('8d bd 50 ff ff ff')
     a1.call('vol_check_session')
     a1.emit('84 c0'); a1.jcc32(0x84, 'ret_epilogue')
     a1.emit('8b 85 48 ff ff ff')
@@ -323,6 +319,8 @@ def _build_vol3_code():
     a1.emit('89 85 48 ff ff ff')
     a1.call('vol_write_atten')
     a1.emit('84 c0'); a1.jcc8(0x74, 'ret_epilogue')
+    a1.emit('89 d8')
+    a1.call('vol_save_pos')
     a1.emit('8b 85 48 ff ff ff')
     a1.emit('89 44 24 08')
     a1.emit('89 5c 24 04')
@@ -331,6 +329,75 @@ def _build_vol3_code():
 
     a1.label('ret_epilogue')
     a1.emit('8b 5d f4 8b 75 f8 8b 7d fc 89 ec 5d c3')
+
+    # Helper: allocate BSS_G_VOL once, check NBT_VOL_OFF, load saved vol-pos (0..30, default 30)
+    a1.label('vol_ensure_state')
+    a1.emit('8b 35'); a1.u32(BSS_G_VOL)
+    a1.emit('85 f6'); a1.jcc8(0x74, 'ves_alloc')
+    a1.label('ves_chk_passive')
+    a1.emit('80 7e 15 00'); a1.jcc8(0x74, 'ves_ret')
+    a1.emit('31 f6')
+    a1.label('ves_ret')
+    a1.emit('c3')
+
+    a1.label('ves_alloc')
+    a1.emit('57 83 ec 28')
+    a1.emit('c7 44 24 04 20 00 00 00')
+    a1.emit('c7 04 24 01 00 00 00')
+    a1.call_va(PLT_CALLOC)
+    a1.emit('85 c0'); a1.jcc8(0x74, 'ves_fail')
+    a1.emit('89 c6')
+    a1.emit('c6 46 10 1e')
+    a1.emit('c7 04 24'); a1.u32(A['ENV_OFF'])
+    a1.call_va(PLT_GETENV)
+    a1.emit('85 c0'); a1.jcc8(0x74, 'ves_load_pos')
+    a1.emit('c6 46 15 01')
+    a1.jmp8('ves_store')
+
+    a1.label('ves_load_pos')
+    a1.emit('8d 7c 24 10')
+    a1.emit('b8'); a1.u32(A['VOL_POS'])
+    a1.emit('6a 0f 5a')
+    a1.call('read_small_file')
+    a1.emit('85 c0'); a1.jcc8(0x7e, 'ves_store')
+    a1.emit('0f b6 07')
+    a1.emit('83 e8 30')
+    a1.emit('83 f8 09'); a1.jcc8(0x77, 'ves_store')
+    a1.emit('89 3c 24')
+    a1.call_va(PLT_ATOI)
+    a1.emit('85 c0'); a1.jcc8(0x79, 'ves_clamp_hi')
+    a1.emit('31 c0')
+    a1.label('ves_clamp_hi')
+    a1.emit('83 f8 1e'); a1.jcc8(0x7e, 'ves_set_pos')
+    a1.emit('6a 1e 58')
+    a1.label('ves_set_pos')
+    a1.emit('88 46 10')
+
+    a1.label('ves_store')
+    a1.emit('89 35'); a1.u32(BSS_G_VOL)
+    a1.emit('83 c4 28 5f')
+    a1.jmp('ves_chk_passive')
+
+    a1.label('ves_fail')
+    a1.emit('31 f6 83 c4 28 5f c3')
+
+    # Helper: persist pos (%eax) to /var/opt/hmi/data/rw/NbtAndroidAutoRT/vol-pos
+    a1.label('vol_save_pos')
+    a1.emit('53 56 83 ec 14')
+    a1.emit('89 c6')
+    a1.emit('c7 44 24 04'); a1.u32(STR_MODE_W)
+    a1.emit('c7 04 24'); a1.u32(A['VOL_POS'])
+    a1.call_va(PLT_FOPEN)
+    a1.emit('85 c0'); a1.jcc8(0x74, 'vsp_ret')
+    a1.emit('89 c3')
+    a1.emit('89 74 24 08')
+    a1.emit('c7 44 24 04'); a1.u32(STR_FMT_DN)
+    a1.emit('89 1c 24')
+    a1.call_va(PLT_FPRINTF)
+    a1.emit('89 1c 24')
+    a1.call_va(PLT_FCLOSE)
+    a1.label('vsp_ret')
+    a1.emit('83 c4 14 5e 5b c3')
 
     a2 = _Asm32(LOGHEALTH_VA)
 
@@ -375,7 +442,7 @@ def _build_vol3_code():
         a2.call_va(PLT_STRSTR)
         a2.emit('85 c0'); a2.jcc32(0x84, 'vcs_inactive')
 
-    a2.emit('c7 44 24 04'); a2.u32(A['SESSION'])
+    a2.emit('c7 44 24 04'); a2.u32(STR_SESSION)
     a2.emit('89 3c 24')
     a2.call_va(PLT_STRSTR)
     a2.emit('85 c0'); a2.jcc8(0x74, 'vcs_sn_ok')
@@ -389,29 +456,14 @@ def _build_vol3_code():
     a2.label('vcs_arm')
     a2.emit('c6 46 11 01')
     a2.emit('89 5e 04')
-    a2.emit('c6 46 10 1e')
     a2.emit('c6 46 12 00')
-    a2.emit('84 d2'); a2.jcc8(0x75, 'vcs_rst0')
-    a2.emit('80 7e 14 00'); a2.jcc8(0x74, 'vcs_ret1')
-    a2.emit('80 7e 13 00'); a2.jcc8(0x74, 'vcs_ret1')
-    a2.label('vcs_rst0')
     a2.emit('c6 46 14 00')
-    a2.emit('31 c0')
-    a2.call('vol_write_atten')
     a2.label('vcs_ret1')
     a2.emit('b0 01 83 c4 18 5b c3')
 
     a2.label('vcs_inactive')
-    a2.emit('80 7e 11 00'); a2.jcc8(0x74, 'vcs_ret0')
     a2.emit('c6 46 11 00')
-    a2.emit('c7 46 04 00 00 00 00')
-    a2.emit('c6 46 10 1e')
     a2.emit('c6 46 12 00')
-    a2.emit('80 7e 14 00'); a2.jcc8(0x74, 'vcs_ret0')
-    a2.emit('80 7e 13 00'); a2.jcc8(0x74, 'vcs_ret0')
-    a2.emit('31 c0')
-    a2.call('vol_write_atten')
-    a2.label('vcs_ret0')
     a2.emit('31 c0 83 c4 18 5b c3')
 
     a2.label('vol_write_atten')
@@ -474,22 +526,18 @@ def _build_vol3_code():
     a2.emit('89 74 24 04 89 1c 24')
     a2.call_va(FN_CLIENT_SEND)
     a2.emit('89 44 24 0c')
+    a2.emit('c7 04 24'); a2.u32(A['ENV_OFF'])
+    a2.call_va(PLT_GETENV)
+    a2.emit('85 c0'); a2.jcc8(0x75, 'sbn_done')
     a2.emit('66 c7 46 0c 02 30')
     a2.emit('c6 46 10 15')
     a2.emit('c6 46 11 0c')
     a2.emit('8b 46 20 85 c0'); a2.jcc8(0x74, 'sbn_send2')
     a2.emit('c6 40 04 01')
-    a2.emit('80 38 02'); a2.jcc8(0x75, 'sbn_send2')
-    a2.emit('89 74 24 10')
-    a2.emit('8b 35'); a2.u32(BSS_G_VOL)
-    a2.emit('85 f6'); a2.jcc8(0x74, 'sbn_rest')
-    a2.emit('31 c0')
-    a2.call('vol_write_atten')
-    a2.label('sbn_rest')
-    a2.emit('8b 74 24 10')
     a2.label('sbn_send2')
     a2.emit('89 74 24 04 89 1c 24')
     a2.call_va(FN_CLIENT_SEND)
+    a2.label('sbn_done')
     a2.emit('8b 44 24 0c')
     a2.emit('83 c4 14 5e 5b c3')
 

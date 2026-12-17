@@ -5,6 +5,8 @@
 P=${NBT_AUDIO_PACKAGE:-/var/opt/hmi/data/rw/NbtAndroidAutoRT}
 R=${NBT_AUDIO_RUNTIME:-/fs/ram3/nbt-aa-native}
 LEGACY_STATE_DIR=${NBT_AUDIO_STATE_DIR:-/fs/ram3}
+LEGACY_VOL_SHM=${NBT_VOL_SHM:-/dev/shmem/nbt-cp-call}
+LEGACY_VOL_CURVE='255 254 253 251 249 246 242 238 233 227 220 213 205 196 187 177 167 156 145 134 122 110 98 86 74 62 50 38 26 13 0'
 
 legacy_enabled() {
   legacy_prof=
@@ -35,7 +37,7 @@ legacy_command() {
     remove) legacy_fkt=054; legacy_handle=7B02; legacy_bytes=7b0200b8 ;;
     *) return 1 ;;
   esac
-  LD_LIBRARY_PATH=/opt/sys/lib:/lib:/usr/lib "$R/nbt_knob" \
+  NBT_VOL_OFF=1 LD_LIBRARY_PATH=/opt/sys/lib:/lib:/usr/lib "$R/nbt_knob" \
     --trace --filter 03 --seconds 2 --fifo "$legacy_dummy" \
     --send "100e,03,00,$legacy_fkt,6,0,1,0,ffff,$legacy_bytes" \
     >"$R/audio-owner-command.log" 2>&1
@@ -112,9 +114,44 @@ legacy_init() {
   legacy_serial=0; legacy_owned=0; legacy_pending=0; legacy_uncertain=0; legacy_armed=0
   legacy_retry=0; legacy_tracked_pid=; legacy_fresh=0; legacy_age=0; legacy_previous_want=0
   legacy_log_pid=; legacy_log_offset=0; legacy_table=; legacy_table_seq=0; legacy_table_used=0
-  legacy_power_previous=; legacy_waking=0
+  legacy_power_previous=; legacy_waking=0; legacy_vol_synced=0
+  if test "$(print -n '\0124' 2>/dev/null)" = T; then legacy_has_print=1; else legacy_has_print=0; fi
   test ! -e "$R/audio-owner.pending" || { legacy_pending=1; legacy_uncertain=1; }
   touch "$R/audio-owner.heartbeat"
+}
+
+# Restore the driver's persisted CarPlay volume (pos 0..30 -> atten byte 24) once per boot
+# as soon as nbt_carplay creates /dev/shmem/nbt-cp-call, before audio starts playing.
+legacy_sync_volume() {
+  test "$legacy_vol_synced" = 0 || return 0
+  test -r "$P/vol-pos" || return 0
+  test -r "$LEGACY_VOL_SHM" && test -w "$LEGACY_VOL_SHM" || return 0
+  set -- $(ls -ln "$LEGACY_VOL_SHM" 2>/dev/null)
+  test "$#" -ge 5 || return 0
+  case "$5" in ''|*[!0-9]*) return 0 ;; esac
+  test "$5" -ge 32832 || return 0
+  legacy_vpos=
+  IFS= read -r legacy_vpos <"$P/vol-pos" 2>/dev/null || return 0
+  case "$legacy_vpos" in ''|*[!0-9]*) return 0 ;; esac
+  test "$legacy_vpos" -ge 0 && test "$legacy_vpos" -le 30 || return 0
+  legacy_vidx=0; legacy_vatten=0
+  for legacy_vv in $LEGACY_VOL_CURVE; do
+    if test "$legacy_vidx" = "$legacy_vpos"; then
+      legacy_vatten=$legacy_vv
+      break
+    fi
+    legacy_vidx=$((legacy_vidx + 1))
+  done
+  legacy_o1=$((legacy_vatten / 64))
+  legacy_o2=$(((legacy_vatten / 8) % 8))
+  legacy_o3=$((legacy_vatten % 8))
+  if test "$legacy_has_print" = 1; then
+    print -n "\\0${legacy_o1}${legacy_o2}${legacy_o3}" | dd of="$LEGACY_VOL_SHM" bs=1 seek=24 count=1 conv=notrunc 2>/dev/null || return 0
+  else
+    printf "\\${legacy_o1}${legacy_o2}${legacy_o3}" | dd of="$LEGACY_VOL_SHM" bs=1 seek=24 count=1 conv=notrunc 2>/dev/null || return 0
+  fi
+  legacy_vol_synced=1
+  echo "[LegacyAudio] restored saved volume pos=$legacy_vpos atten=$legacy_vatten"
 }
 
 legacy_read_power() {
@@ -237,6 +274,7 @@ legacy_step() {
     legacy_enabled && test ! -e "$P/disabled" && legacy_active=1
   fi
   test "$legacy_retry" -le 0 || legacy_retry=$((legacy_retry - 1))
+  test "$legacy_active" != 1 || legacy_sync_volume
   if test "$legacy_active" = 1 && legacy_read_status && legacy_service_alive; then
     if test "$legacy_tracked_pid" != "$legacy_pid"; then
       legacy_tracked_pid=$legacy_pid; legacy_fresh=0; legacy_age=0

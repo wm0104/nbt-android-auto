@@ -513,6 +513,8 @@ def _install_slots(nbt, log, manifest, root='', force=False, gateway='', most_mo
     else:
         nbt.run("rm -f '%s/audio-profile'" % rt_root, check=False)
         log('  已使用上游原版音源方案（F3 / F6，未启用老车 B8 通道）')
+    if not opts['vol3']:
+        nbt.run("rm -f '%s/vol-pos'" % rt_root, check=False)
 
     if opts['wheel1']:
         nbt.put(b'prev-first\n', rt_root + '/wheel-controls', '644')
