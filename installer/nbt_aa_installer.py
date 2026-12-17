@@ -404,7 +404,9 @@ def _preflight_diag_probe(nbt, host, gateway='', root=''):
     ram_rt = '/fs/ram3/nbt-aa-native'
     gw_ip, gw_ok = _probe_gateway_reachable(host, gateway)
     cmd = (
-        "echo '@INSTALLED@'; test -f '%s/VERSION' -a -f '%s/libNbtAndroidAuto.so' && echo YES || echo NO; "
+        "echo '@INSTALLED@'; (test -f '%s/VERSION' -o -f '%s/slot-a/version' -o -f '%s/slot-b/version') && test -f '%s/libNbtAndroidAuto.so' && echo YES || echo NO; "
+        "echo '@LAYOUT@'; if test -f '%s/slot-a/version' -o -f '%s/slot-b/version'; then echo UPSTREAM_AB; elif test -f '%s/VERSION'; then echo ZH_LEGACY; else echo UNKNOWN; fi; "
+        "echo '@SLOT_VER@'; cat /fs/ram3/nbt-aa-slot '%s/slot' '%s/slot-a/version' '%s/slot-b/version' '%s/VERSION' 2>/dev/null; echo ''; "
         "echo '@PLUGIN_LOADED@'; pidin -p HmiMain3D mem 2>/dev/null | grep -q NbtAndroidAuto && echo YES || echo NO; "
         "echo '@NBTAAD@'; (test -d '%s/var/opt/hmi/data/rw/Plugins/NbtAad' -o -d /opt/hmi/ID5/data/ro/Plugins/NbtAad) && echo YES || echo NO; "
         "echo '@PROCS@'; pidin arg 2>/dev/null | grep -e native_service -e nbt_knob -e audio-owner -e display-owner -e nbt_decoder -e nbt_carplay; "
@@ -414,7 +416,10 @@ def _preflight_diag_probe(nbt, host, gateway='', root=''):
         "echo '@HWFAIL@'; test -e '%s/decoder.hwfail' && echo YES || echo NO; "
         "echo '@CP_LAST@'; f=`ls -t '%s'/carplay-*.log 2>/dev/null | sed 1q`; "
         "if test -n \"$f\"; then tail -30 \"$f\" 2>/dev/null; fi"
-        % (root + RT_DIR, root + PLUGIN_DIR, root, ram_rt, ram_rt)
+        % (root + RT_DIR, root + RT_DIR, root + RT_DIR, root + PLUGIN_DIR,
+           root + RT_DIR, root + RT_DIR, root + RT_DIR,
+           root + RT_DIR, root + RT_DIR, root + RT_DIR, root + RT_DIR,
+           root, ram_rt, ram_rt)
     )
     _, out, _ = nbt.run(cmd, check=False, timeout=20)
     raw = out.decode('utf-8', 'replace')
@@ -424,7 +429,7 @@ def _preflight_diag_probe(nbt, host, gateway='', root=''):
         if marker not in raw:
             return ''
         part = raw.split(marker, 1)[1]
-        for nxt in ('@INSTALLED@', '@PLUGIN_LOADED@', '@NBTAAD@', '@PROCS@', '@USB_APPLE@', '@STATE@', '@HIDDEN@', '@HWFAIL@', '@CP_LAST@'):
+        for nxt in ('@INSTALLED@', '@LAYOUT@', '@SLOT_VER@', '@PLUGIN_LOADED@', '@NBTAAD@', '@PROCS@', '@USB_APPLE@', '@STATE@', '@HIDDEN@', '@HWFAIL@', '@CP_LAST@'):
             if nxt != marker and nxt in part:
                 part = part.split(nxt, 1)[0]
         return part.strip()
@@ -432,10 +437,13 @@ def _preflight_diag_probe(nbt, host, gateway='', root=''):
     procs = section('PROCS')
     usb_apple_txt = section('USB_APPLE')
     cp_last = section('CP_LAST')
+    layout = section('LAYOUT') or 'UNKNOWN'
     st = {
         'gateway_ip': gw_ip,
         'gateway_ok': gw_ok,
         'installed': section('INSTALLED') == 'YES',
+        'layout': layout,
+        'slot_ver': ' | '.join(ln.strip() for ln in section('SLOT_VER').splitlines() if ln.strip()),
         'plugin_loaded': section('PLUGIN_LOADED') == 'YES',
         'has_nbtaad': section('NBTAAD') == 'YES',
         'proc_ns': 'native_service' in procs,
@@ -472,24 +480,28 @@ def _format_four_layer_verdict(st, live_knob_lines=None, record_knob=False):
     gw_desc = ('在线 (%s:6801)' % st['gateway_ip']) if st['gateway_ok'] else '未响应/休眠（不影响取日志，仅影响远程重启）'
     out.append('[1] 车机与网关：SSH 连通正常 | ZGW 网关：%s' % gw_desc)
     # Layer 2
+    layout = st.get('layout', 'UNKNOWN')
+    layout_tag = '上游 A/B 槽位版' if layout == 'UPSTREAM_AB' else ('中文老 NBT 兼容版' if layout == 'ZH_LEGACY' else '未知结构')
     if not st['installed']:
         l2 = '异常！未检测到完整安装包文件，请先点击「安装 / 更新」。'
     elif not st['plugin_loaded']:
-        l2 = '未生效！HmiMain3D 未加载插件（常见原因：安装后未重启车机，或未开通 REMOTE_HMI / CONNECTED_DRIVE 编码）。'
+        l2 = '未生效（%s）！HmiMain3D 未加载插件（常见原因：安装后未重启车机，或未开通 REMOTE_HMI / TERMINAL_UI / CONNECTED_DRIVE 编码）。' % layout_tag
     elif not st['proc_ns']:
-        l2 = '异常！插件已加载但 native_service 后台服务未运行。'
+        l2 = '异常（%s）！插件已加载但 native_service 后台服务未运行。' % layout_tag
     else:
         missing = []
         if not st['proc_knob']:
             missing.append('nbt_knob(旋钮)')
-        if not st['proc_audio']:
+        if layout == 'ZH_LEGACY' and not st['proc_audio']:
             missing.append('audio-owner(B8音源)')
         if not st['proc_dec']:
             missing.append('nbt_decoder(解码器)')
         if missing:
-            l2 = '部分异常！缺失进程：' + '、'.join(missing)
+            l2 = '部分异常（%s）！缺失进程：%s' % (layout_tag, '、'.join(missing))
         else:
-            l2 = '正常（插件已加载，核心后台服务均在运行）'
+            l2 = '正常（%s；插件已加载，核心后台服务均在运行）' % layout_tag
+    if st.get('slot_ver'):
+        l2 += ' | 版本/槽位：%s' % st['slot_ver']
     if st['has_nbtaad']:
         l2 += ' [注意：检测到 NbtAad 插件，可能存在冲突]'
     out.append('[2] 插件与服务：' + l2)
@@ -690,7 +702,7 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
     code, ram_out, _ = nbt.run("ls -t '%s' 2>/dev/null" % ram_rt, check=False, timeout=15)
     if code == 0:
         for name in ram_out.decode('utf-8', 'replace').split():
-            if name.endswith('.log') or name.endswith('.txt'):
+            if name != 'knob.log' and (name.endswith('.log') or name.endswith('.txt')):
                 full = ram_rt + '/' + name
                 if full not in sources:
                     sources.append(full)
@@ -699,15 +711,20 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
         '/fs/ram3/nbt-aa-plugin.log',
         '/fs/ram3/nbt-aa-boot.log',
         '/fs/ram3/nbt-aa-state',
+        '/fs/ram3/nbt-aa-slot',
+        '/fs/ram3/nbt-reboot.log',
         '/fs/ram3/nbt-cluster.log',
         '/fs/ram3/nbt-cp-bt-mode',
-        ram_rt + '/knob.log',
         ram_rt + '/native.log',
         ram_rt + '/audio-owner.log',
         ram_rt + '/display-owner.log',
         root + RT_DIR + '/VERSION',
+        root + RT_DIR + '/slot',
+        root + RT_DIR + '/slot-a/version',
+        root + RT_DIR + '/slot-b/version',
         root + RT_DIR + '/most-minor',
         root + RT_DIR + '/audio-profile',
+        root + RT_DIR + '/audio-source',
         root + RT_DIR + '/wheel-controls',
         root + RT_DIR + '/display-profile',
         root + RT_DIR + '/gateway',
@@ -741,14 +758,27 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
                 elif not carplay_text and base.startswith('carplay-') and base.endswith('.log'):
                     carplay_text = data.decode('utf-8', 'replace')
 
+        # Save knob.log head (startup MOST/DSI handshake) + tail (up to 4000 lines, safe for huge logs)
+        _, knob_head_data, _ = nbt.run("sed 200q '%s' 2>/dev/null" % knob_log_path, check=False, timeout=20)
+        if knob_head_data:
+            archive.writestr('knob-head.log', knob_head_data)
+            count += 1
+        _, knob_tail_data, _ = nbt.run("tail -4000 '%s' 2>/dev/null" % knob_log_path, check=False, timeout=25)
+        if knob_tail_data:
+            archive.writestr(knob_log_path.lstrip('/'), knob_tail_data)
+            count += 1
+        if not knob_text:
+            knob_text = (knob_head_data.decode('utf-8', 'replace') + '\n' + knob_tail_data.decode('utf-8', 'replace')).strip()
+
         overview_cmd = (
             "echo '=== uname ==='; uname -a; "
             "echo '=== RT_DIR ==='; ls -la '%s' 2>/dev/null; "
+            "echo '=== Upstream Slots (if any) ==='; ls -la '%s/slot-a' '%s/slot-b' 2>/dev/null; "
             "echo '=== PLUGIN_DIR ==='; ls -la '%s' 2>/dev/null; "
             "echo '=== All Plugins ==='; ls -la '%s/var/opt/hmi/data/rw/Plugins' /opt/hmi/ID5/data/ro/Plugins 2>/dev/null; "
             "echo '=== RAM dir (incl. decoder flags) ==='; ls -la '%s' 2>/dev/null; "
             "echo '=== pidin arg (core + audio + MOST/DSI) ==='; pidin arg 2>&1 | grep -e native_service -e nbt_ -e NmeCmdLine -e audio-owner -e display-owner -e HmiMain -e most -e MOST -e dsi -e DSI -e zbe -e ZBE -e a2i -e io-audio -e natp -e Audio"
-            % (root + RT_DIR, root + PLUGIN_DIR, root, ram_rt)
+            % (root + RT_DIR, root + RT_DIR, root + RT_DIR, root + PLUGIN_DIR, root, ram_rt)
         )
         _, overview_data, _ = nbt.run(overview_cmd, check=False, timeout=25)
         archive.writestr('overview.txt', overview_data)
@@ -779,12 +809,10 @@ def save_logs(nbt, log, target_zip, root='', record_knob=False, record_seconds=1
         archive.writestr('system_probe.txt', probe_data)
         count += 1
 
-        slog_cmd = (
-            "sloginfo 2>/dev/null | grep -e nbt -e NBT -e most -e MOST -e dsi -e DSI -e ZBE -e Knob -e DisplayManager -e Audio -e udio -e a2i -e A2I | tail -120"
-        )
-        _, slog_data, _ = nbt.run(slog_cmd, check=False, timeout=25)
-        if slog_data:
-            archive.writestr('slog_filtered.txt', slog_data)
+        # Save full unfiltered sloginfo tail (3000 lines, captures io-usb, camera, MOST, audio, etc.)
+        _, slog_full_data, _ = nbt.run("sloginfo 2>/dev/null | tail -3000", check=False, timeout=25)
+        if slog_full_data:
+            archive.writestr('slog.txt', slog_full_data)
             count += 1
 
         live_knob_text = live_knob_bytes.decode('utf-8', 'replace')
